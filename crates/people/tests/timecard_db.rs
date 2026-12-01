@@ -1067,3 +1067,134 @@ async fn read_only_role_cannot_write() {
     .await;
     assert_eq!(got.status, 500);
 }
+
+/// 測定を作成の時刻つきで入れる (`at` は打刻と同じ基準からの秒)
+async fn measurement_at(tenant: Uuid, employee: Uuid, level: f64, at: i64, is_dev: bool) -> Uuid {
+    admin()
+        .await
+        .query_one(
+            "INSERT INTO alc_api.measurements (tenant_id, employee_id, alcohol_level, result, is_dev, created_at) \
+             VALUES ($1, $2, $3, 'pass', $4, to_timestamp(1767225600 + $5::bigint)) RETURNING id",
+            &[&tenant, &employee, &level, &is_dev, &at],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// 機体が自分で送った打刻 (測定の id が無い) は、直後に始まった同じ社員の測定に結ぶ
+#[tokio::test]
+async fn device_punch_without_measurement_id_links_to_following_measurement() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let emp = employee_with(t, "推定 太郎", Some("G001"), Some("2024010120290131")).await;
+    let emp2 = employee_with(t, "推定 次郎", Some("G002"), Some("2024020120290229")).await;
+    let lic = |nfc: &str| json!({ "card_id": nfc, "card_kind": "license" });
+
+    // ① 打刻 → 20 秒後に測定: 結ぶ
+    let r1 = hub_row(
+        t,
+        1,
+        "cores3-1",
+        "timecard",
+        lic("2024010120290131"),
+        1_000,
+        false,
+    )
+    .await;
+    let m1 = measurement_at(t, emp, 0.0, 1_020, false).await;
+    // ② 続けて 2 回かざした: 測定に結ぶのは後の 1 回だけ
+    let r2a = hub_row(
+        t,
+        2,
+        "cores3-1",
+        "timecard",
+        lic("2024020120290229"),
+        2_000,
+        false,
+    )
+    .await;
+    let r2b = hub_row(
+        t,
+        3,
+        "cores3-1",
+        "timecard",
+        lic("2024020120290229"),
+        2_022,
+        false,
+    )
+    .await;
+    let m2 = measurement_at(t, emp2, 0.05, 2_030, false).await;
+    // ③ 測定が 10 分後: 結ばない
+    let r3 = hub_row(
+        t,
+        4,
+        "cores3-1",
+        "timecard",
+        lic("2024010120290131"),
+        5_000,
+        false,
+    )
+    .await;
+    measurement_at(t, emp, 0.0, 5_600, false).await;
+    // ④ 画面の打刻が列で持っている測定は取らない (機体の打刻は空のまま)
+    let r4 = hub_row(
+        t,
+        5,
+        "cores3-1",
+        "timecard",
+        lic("2024010120290131"),
+        8_000,
+        false,
+    )
+    .await;
+    let m4 = measurement_at(t, emp, 0.0, 8_010, false).await;
+    let r4s = hub_row(
+        t,
+        6,
+        "browser",
+        "timecard",
+        json!({ "employee_id": emp.to_string(), "measurement_id": m4.to_string() }),
+        8_005,
+        false,
+    )
+    .await;
+    // ⑤ 軸が違う (dev の測定) なら結ばない
+    let r5 = hub_row(
+        t,
+        7,
+        "cores3-1",
+        "timecard",
+        lic("2024010120290131"),
+        11_000,
+        false,
+    )
+    .await;
+    measurement_at(t, emp, 0.0, 11_010, true).await;
+
+    let list = call(&app, "GET", "/api/timecard/punches", Some(t), None).await;
+    assert_eq!(list.status, 200);
+    let punches = list.json()["punches"].as_array().unwrap().clone();
+    let by = |id: Uuid| {
+        punches
+            .iter()
+            .find(|p| p["id"] == id.to_string())
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by(r1)["measurement_id"], m1.to_string());
+    assert_eq!(by(r1)["alcohol_level"], 0.0);
+    assert_eq!(by(r1)["result"], "pass");
+    assert!(by(r2a)["measurement_id"].is_null());
+    assert_eq!(by(r2b)["measurement_id"], m2.to_string());
+    assert_eq!(by(r2b)["alcohol_level"], 0.05);
+    assert!(by(r3)["measurement_id"].is_null());
+    assert!(by(r4)["measurement_id"].is_null());
+    assert_eq!(by(r4s)["measurement_id"], m4.to_string());
+    assert!(by(r5)["measurement_id"].is_null());
+
+    // CSV も同じ結び方 (測定の id の列が埋まる)
+    let csv = call(&app, "GET", "/api/timecard/punches/csv", Some(t), None).await;
+    assert_eq!(csv.status, 200);
+    assert!(String::from_utf8_lossy(&csv.body).contains(&m1.to_string()));
+}

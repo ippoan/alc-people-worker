@@ -499,11 +499,46 @@ WITH p AS (
 "#;
 
     /// 打刻に結ばれた測定 (列 `hub_measurements.measurement_id` の外部キー。tenant・軸・社員は取り込みで確かめてある)
-    /// と、その測定の点呼のセッション (同じ測定に複数あれば新しい方の 1 行)
+    /// と、その測定の点呼のセッション (同じ測定に複数あれば新しい方の 1 行)。
+    ///
+    /// **列が空の打刻は、直後に始まった同じ社員の測定に結ぶ** (`guess`)。機体 (CoreS3 など) が自分で送る
+    /// 打刻はタッチの瞬間に飛び、画面が測定を始めるのはその後なので、行に測定の id が載らない。
+    /// 画面は同じタッチで測定へ進んでいるのに、一覧ではアルコールの値が出なかった。
+    /// 当てるのは次をすべて満たす測定の最も早い 1 件:
+    /// - 同じ tenant・軸 (`is_dev`)・社員で、作成が打刻の 1 分前〜5 分後 (機体の時計のずれを 1 分みる)
+    /// - 他の打刻の行に列で結ばれていない (画面が書いた打刻が既に持っている測定を取らない)
+    /// - 打刻とその測定の間に、同じ社員の別の打刻が無い (続けてかざした 2 回目だけに結ぶ)
     const PUNCH_MEASUREMENT_JOIN: &str = r#"
+LEFT JOIN LATERAL (
+    SELECT g.id
+    FROM alc_api.measurements g
+    WHERE p.measurement_id IS NULL
+      AND p.employee_id IS NOT NULL
+      AND g.tenant_id = p.tenant_id
+      AND g.is_dev = p.is_dev
+      AND g.employee_id = p.employee_id
+      AND g.created_at BETWEEN p.punched_at - interval '1 minute'
+                           AND p.punched_at + interval '5 minutes'
+      AND NOT EXISTS (
+          SELECT 1 FROM alc_api.hub_measurements linked
+          WHERE linked.tenant_id = g.tenant_id
+            AND linked.measurement_id = g.id
+            AND linked.kind IN ('timecard', 'license')
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM p later
+          WHERE later.tenant_id = p.tenant_id
+            AND later.is_dev = p.is_dev
+            AND later.employee_id = p.employee_id
+            AND later.punched_at > p.punched_at
+            AND later.punched_at <= g.created_at
+      )
+    ORDER BY g.created_at ASC, g.id ASC
+    LIMIT 1
+) guess ON true
 LEFT JOIN alc_api.measurements m
        ON m.tenant_id = p.tenant_id
-      AND m.id = p.measurement_id
+      AND m.id = COALESCE(p.measurement_id, guess.id)
 LEFT JOIN LATERAL (
     SELECT ts.status, ts.tenko_method, ts.manager_judgment_method
     FROM alc_api.tenko_sessions ts
