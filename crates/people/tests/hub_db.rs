@@ -550,7 +550,7 @@ async fn list_filters_and_links_keys() {
     }
 }
 
-/// 一覧: 列 `measurement_id` で結ばれた点呼の区分・確定の方法・場所を返す (同じ測定に複数あれば新しい方)。
+/// 一覧: 列 `measurement_id` で結ばれた点呼の区分・確定の方法・場所・id・状態を返す (同じ測定に複数あれば新しい方)。
 /// 結ばれていない行と、測定が在っても点呼が無い行は null
 #[tokio::test]
 async fn list_carries_tenko_method_and_location() {
@@ -567,22 +567,30 @@ async fn list_carries_tenko_method_and_location() {
         )
         .await
         .unwrap();
-    for (method, judged, location, at) in [
-        ("遠隔点呼", None, Some("旧営業所"), 0_i64),
-        ("IT点呼", Some("in_person"), Some("本社営業所"), 60),
+    let mut newest = Uuid::nil();
+    for (method, judged, location, status, at) in [
+        ("遠隔点呼", None, Some("旧営業所"), "cancelled", 0_i64),
+        (
+            "IT点呼",
+            Some("in_person"),
+            Some("本社営業所"),
+            "interrupted",
+            60,
+        ),
     ] {
-        admin()
+        newest = admin()
             .await
-            .execute(
+            .query_one(
                 "INSERT INTO alc_api.tenko_sessions \
                    (tenant_id, employee_id, tenko_type, status, measurement_id, is_dev, tenko_method, \
                     manager_judgment_method, location, created_at) \
-                 VALUES ($1, $2, 'pre_operation', 'completed', $3, false, $4, $5, $6, \
-                         to_timestamp(1767225600 + $7::bigint))",
-                &[&t, &emp, &m_it, &method, &judged, &location, &at],
+                 VALUES ($1, $2, 'pre_operation', $3, $4, false, $5, $6, $7, \
+                         to_timestamp(1767225600 + $8::bigint)) RETURNING id",
+                &[&t, &emp, &status, &m_it, &method, &judged, &location, &at],
             )
             .await
-            .unwrap();
+            .unwrap()
+            .get(0);
     }
     let body = json!([
         in_session(m("hub-1", "alcohol", 1, json!({ "measurement_id": m_it }))),
@@ -598,7 +606,7 @@ async fn list_carries_tenko_method_and_location() {
 
     let all = get(&app, t, "", false).await.json();
     // 1 回の POST は受信の時刻が同じなので、並びは seq で揃えて比べる
-    let mut seen: Vec<(i64, Value, Value, Value, Value)> = all["items"]
+    let mut seen: Vec<(i64, Value, Value, Value, Value, Value, Value)> = all["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -609,6 +617,8 @@ async fn list_carries_tenko_method_and_location() {
                 r["manager_judgment_method"].clone(),
                 r["tenko_location"].clone(),
                 r["measurement_status"].clone(),
+                r["tenko_session_id"].clone(),
+                r["tenko_session_status"].clone(),
             )
         })
         .collect();
@@ -621,13 +631,98 @@ async fn list_carries_tenko_method_and_location() {
                 json!("IT点呼"),
                 json!("in_person"),
                 json!("本社営業所"),
-                json!("completed")
+                json!("completed"),
+                json!(newest),
+                json!("interrupted")
             ),
             // 測定は在るが点呼まで進まなかった (started のまま) = 画面の「未完了」
-            (2, Value::Null, Value::Null, Value::Null, json!("started")),
-            (3, Value::Null, Value::Null, Value::Null, Value::Null),
+            (
+                2,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                json!("started"),
+                Value::Null,
+                Value::Null
+            ),
+            (
+                3,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null
+            ),
         ]
     );
+}
+
+/// 一覧: 営業所で絞ると、その営業所に所属する機体の鍵の行 (鍵に結び付いた hub の行も) だけを返す。
+/// 他の営業所・所属の無い端末の行は返さない
+#[tokio::test]
+async fn list_filters_by_office() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let key_a = "alarm:aaaaaaaaaaaaaaaa";
+    let key_b = "alarm:bbbbbbbbbbbbbbbb";
+    let mut offices = Vec::new();
+    for (name, key) in [("本社営業所", key_a), ("北営業所", key_b)] {
+        let office: Uuid = admin()
+            .await
+            .query_one(
+                "INSERT INTO alc_api.tenko_offices (tenant_id, name) VALUES ($1, $2) RETURNING id",
+                &[&t, &name],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        admin()
+            .await
+            .execute(
+                "INSERT INTO alc_api.tenko_office_devices (tenant_id, office_id, device_id) \
+                 VALUES ($1, $2, $3)",
+                &[&t, &office, &key],
+            )
+            .await
+            .unwrap();
+        offices.push(office);
+    }
+    for body in [
+        // 鍵 A の行と、鍵 A に結び付いた hub-a の行
+        json!({ "device_id": key_a, "kind": "alcohol", "seq": 1, "via_device_id": "hub-a", "payload": {} }),
+        m("hub-a", "temperature", 2, json!({})),
+        m(key_b, "alcohol", 1, json!({})),
+        m("hub-none", "alcohol", 1, json!({})),
+    ] {
+        assert_eq!(post(&app, t, body, false).await.status, 201);
+    }
+
+    let devices = |q: String| {
+        let app = &app;
+        async move {
+            let mut d: Vec<String> = get(app, t, &q, false).await.json()["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["device_id"].as_str().unwrap().to_owned())
+                .collect();
+            d.sort();
+            d
+        }
+    };
+    assert_eq!(
+        devices(format!("?office_id={}", offices[0])).await,
+        vec!["alarm:aaaaaaaaaaaaaaaa", "hub-a"]
+    );
+    assert_eq!(
+        devices(format!("?office_id={}", offices[1])).await,
+        vec!["alarm:bbbbbbbbbbbbbbbb"]
+    );
+    assert!(devices(format!("?office_id={}", Uuid::new_v4()))
+        .await
+        .is_empty());
+    assert_eq!(devices(String::new()).await.len(), 4);
 }
 
 #[tokio::test]
