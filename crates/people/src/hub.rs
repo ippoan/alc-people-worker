@@ -3,7 +3,7 @@
 //!
 //! - `POST /hub/measurements` (201) — 測定の取り込み (配列でも 1 件でも。1〜500 件)。cf-alc-recorder が auth-worker の
 //!   内部用の proxy から呼ぶ。同じ (tenant, 端末, 連番, dev の軸) の再送は数えるだけで入れない (`duplicates`)
-//! - `GET /hub/measurements` (`?device_id=&kind=&exclude_kind=&session_id=&from=&to=&office_id=&limit=&offset=`) — 一覧 (受信の新しい順。
+//! - `GET /hub/measurements` (`?device_id=&kind=&exclude_kind=&session_id=&from=&to=&office_id=&per_session=&limit=&offset=`) — 一覧 (受信の新しい順。
 //!   1 件多く引いて `has_more` を返し、同じ絞り込みの全体の件数 `total`・点呼に畳んだ数 `total_sessions` も返す)。alc-app の画面と auth-worker の MCP (試験記録) が呼ぶ
 //!
 //! 打刻 (`kind = "timecard"`) は、取り込みの時点でカードを社員に解決し、payload の `employee_id` に凍結する
@@ -146,26 +146,45 @@ pub mod sql {
                   WHERE d.tenant_id = h.tenant_id AND d.office_id = $7)) \
             AND ($8::text IS NULL OR h.kind <> $8)";
 
-    /// 一覧 (受信の新しい順、1 件多く引く)。絞り込みは [`FILTERED`] / $9 件数 / $10 飛ばす件数。
+    /// 一覧の列 (`h` = 絞り込んだ測定 + 機体の鍵 `key_id`)。
     /// `machine_id` は hub の ID の行を、結び付いた鍵の ID (最後に見えたもの) に畳む。dev の軸は跨がない。
     /// 列 `measurement_id` で結ばれた点呼 (同じ測定に複数あれば新しい方) の区分・確定の方法・場所と、点呼の id・状態も返す
     /// (打刻の一覧 [`crate::timecard`] と同じ結び方。結ばれていなければ NULL。運行管理者の画面が行から点呼を中断・再開・取消する)。
     /// 結ばれた測定の状態 (`started` / `completed` …) も返す (点呼まで進まなかった回を画面が「未完了」と出すため)
-    pub const LIST: &str = const_format::concatcp!(
-        "SELECT h.id, h.tenant_id, h.device_id, h.kind, h.payload, h.seq, h.session_id, \
+    const COLUMNS: &str = "SELECT h.id, h.tenant_id, h.device_id, h.kind, h.payload, h.seq, h.session_id, \
                 h.via_device_id, COALESCE(h.key_id, h.device_id) AS machine_id, h.recorded_at, h.created_at, \
-                ts.tenko_method, ts.manager_judgment_method, ts.location, ms.status, ts.id, ts.status \
-           FROM (SELECT h.*, link.key_id",
-        FILTERED,
-        ") h \
-           LEFT JOIN alc_api.measurements ms ON ms.tenant_id = h.tenant_id AND ms.id = h.measurement_id \
+                ts.tenko_method, ts.manager_judgment_method, ts.location, ms.status, ts.id, ts.status";
+
+    /// 一覧の列のための結合 ([`COLUMNS`])
+    const JOINS: &str = " LEFT JOIN alc_api.measurements ms ON ms.tenant_id = h.tenant_id AND ms.id = h.measurement_id \
            LEFT JOIN LATERAL ( \
                 SELECT s.id, s.status, s.tenko_method, s.manager_judgment_method, s.location FROM alc_api.tenko_sessions s \
                  WHERE s.tenant_id = h.tenant_id AND s.is_dev = h.is_dev AND s.measurement_id = h.measurement_id \
                  ORDER BY s.created_at DESC, s.id DESC LIMIT 1 \
-           ) ts ON true \
-          ORDER BY h.created_at DESC, h.id DESC \
+           ) ts ON true";
+
+    /// 一覧 (受信の新しい順、測定単位で 1 件多く引く)。絞り込みは [`FILTERED`] / $9 件数 / $10 飛ばす件数
+    pub const LIST: &str = const_format::concatcp!(
+        COLUMNS,
+        " FROM (SELECT h.*, link.key_id",
+        FILTERED,
+        ") h",
+        JOINS,
+        " ORDER BY h.created_at DESC, h.id DESC \
           LIMIT $9 OFFSET $10"
+    );
+
+    /// 一覧を 1 回の点呼 (同じ session_id。無い測定は 1 件で 1 回) 単位で区切る。$9 点呼の数 / $10 飛ばす点呼の数。
+    /// 点呼は最後の受信が新しい順、その点呼の測定を全部返す (同じ点呼の測定は続けて並ぶ)
+    pub const LIST_BY_SESSION: &str = const_format::concatcp!(
+        "WITH f AS (SELECT h.*, link.key_id, COALESCE(h.session_id, h.id::text) AS skey",
+        FILTERED,
+        "), page AS (SELECT skey, MAX(created_at) AS last_at FROM f GROUP BY skey \
+                     ORDER BY last_at DESC, skey DESC LIMIT $9 OFFSET $10) ",
+        COLUMNS,
+        " FROM f h JOIN page p ON p.skey = h.skey",
+        JOINS,
+        " ORDER BY p.last_at DESC, p.skey DESC, h.created_at DESC, h.id DESC"
     );
 
     /// 絞り込み ([`FILTERED`]) に当たる測定の件数と、1 回の点呼 (同じ session_id。無い測定は 1 件で 1 回) に畳んだ数
@@ -261,6 +280,8 @@ pub struct HubMeasurementFilter {
     pub office_id: Option<Uuid>,
     /// この kind を除く (点呼の画面が打刻を外す)。kind と同じ allowlist で検査する
     pub exclude_kind: Option<String>,
+    /// true なら limit・offset を 1 回の点呼 (session_id) の数で数える (画面の 1 行 = 1 点呼に揃える)
+    pub per_session: Option<bool>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -281,7 +302,7 @@ pub struct ListResponse {
 /// 一覧の 1 ページと全体の件数 ([`list`] の戻り値)
 #[derive(Debug)]
 pub struct ListPage {
-    /// `limit + 1` 件まで (次のページの有無を見るため)
+    /// 測定単位は `limit + 1` 件まで (次のページの有無を見るため)。点呼単位は `limit` 回分の点呼の測定全部
     pub items: Vec<HubMeasurement>,
     pub total: i64,
     pub total_sessions: i64,
@@ -466,7 +487,13 @@ pub async fn list(
     limit: i64,
     offset: i64,
 ) -> Result<ListPage, Error> {
-    let fetch = limit + 1;
+    // 測定単位は 1 件多く引いて次のページの有無を見る。点呼単位は件数 (total_sessions) から決める
+    let per_session = filter.per_session == Some(true);
+    let (list_sql, fetch) = if per_session {
+        (sql::LIST_BY_SESSION, limit)
+    } else {
+        (sql::LIST, limit + 1)
+    };
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
@@ -483,7 +510,7 @@ pub async fn list(
             let mut list_params = filter_params.to_vec();
             list_params.push((&fetch, Type::INT8));
             list_params.push((&offset, Type::INT8));
-            let rows = tx.query_typed(sql::LIST, &list_params).await?;
+            let rows = tx.query_typed(list_sql, &list_params).await?;
             let counts = tx.query_typed(sql::COUNT, &filter_params).await?;
             Ok(ListPage {
                 items: rows.iter().map(measurement).collect(),
@@ -602,6 +629,7 @@ async fn list_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
     let (limit, offset) = clamp_paging(&filter);
+    let per_session = filter.per_session == Some(true);
     let mut pg = state.pg.lock().await;
     let ListPage {
         mut items,
@@ -610,8 +638,14 @@ async fn list_handler(
     } = list(&mut pg, tenant_id, dev.get(), filter, limit, offset)
         .await
         .map_err(|e| state.db_fail("hub list", &e))?;
-    let has_more = items.len() as i64 > limit;
-    items.truncate(limit as usize);
+    // 点呼単位は 1 ページの測定の数が決まらないので、点呼の数で次のページの有無を見る (切り詰めない)
+    let has_more = if per_session {
+        offset + limit < total_sessions
+    } else {
+        let more = items.len() as i64 > limit;
+        items.truncate(limit as usize);
+        more
+    };
     Ok(Json(ListResponse {
         items,
         limit,
