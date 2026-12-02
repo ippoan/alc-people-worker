@@ -755,6 +755,34 @@ async fn list_filters_by_office() {
         totals(format!("?office_id={}&limit=1", offices[0])).await,
         (1, 2, 2, true)
     );
+
+    // 点呼単位: limit・offset を点呼の数で数え、その点呼の測定を全部返す (最後の受信が新しい点呼から)。
+    // 次のページの有無は点呼の数で決まる
+    let page = get(&app, t, "?per_session=true&limit=2", false)
+        .await
+        .json();
+    let rows: Vec<(&str, &str)> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["device_id"].as_str().unwrap(),
+                r["session_id"].as_str().unwrap_or("-"),
+            )
+        })
+        .collect();
+    assert_eq!(rows.len(), 3);
+    // 同じ点呼の 2 件は続けて並ぶ (先頭の点呼 = 最後に受けた boot1-1)
+    assert_eq!(
+        rows[..2],
+        [("hub-none", "boot1-1"), ("hub-none", "boot1-1")]
+    );
+    assert_eq!(page["has_more"], json!(true));
+    assert_eq!(
+        totals("?per_session=true&limit=2&offset=4".into()).await,
+        (1, 6, 5, false)
+    );
 }
 
 #[tokio::test]
