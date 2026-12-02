@@ -3,7 +3,7 @@
 //!
 //! - `POST /hub/measurements` (201) — 測定の取り込み (配列でも 1 件でも。1〜500 件)。cf-alc-recorder が auth-worker の
 //!   内部用の proxy から呼ぶ。同じ (tenant, 端末, 連番, dev の軸) の再送は数えるだけで入れない (`duplicates`)
-//! - `GET /hub/measurements` (`?device_id=&kind=&session_id=&from=&to=&limit=&offset=`) — 一覧 (受信の新しい順。
+//! - `GET /hub/measurements` (`?device_id=&kind=&session_id=&from=&to=&office_id=&limit=&offset=`) — 一覧 (受信の新しい順。
 //!   総数は返さず、1 件多く引いて `has_more` だけ返す)。alc-app の画面と auth-worker の MCP (試験記録) が呼ぶ
 //!
 //! 打刻 (`kind = "timecard"`) は、取り込みの時点でカードを社員に解決し、payload の `employee_id` に凍結する
@@ -120,16 +120,18 @@ pub mod sql {
                 AND m.is_dev = (coalesce(current_setting('app.device_dev', true), '') = '1'))) \
          ON CONFLICT (tenant_id, device_id, seq, is_dev) DO NOTHING";
 
-    /// 一覧 (受信の新しい順、1 件多く引く)。$1 tenant_id / $2 device_id / $3 kind / $4 session_id / $5 from / $6 to
-    /// (どれも NULL なら絞らない) / $7 件数 / $8 飛ばす件数。
+    /// 一覧 (受信の新しい順、1 件多く引く)。$1 tenant_id / $2 device_id / $3 kind / $4 session_id / $5 from / $6 to /
+    /// $9 office_id (どれも NULL なら絞らない) / $7 件数 / $8 飛ばす件数。
+    /// 営業所で絞ると、その営業所に所属する機体の鍵 (`tenko_office_devices`) の行だけ返す (鍵は `machine_id` で比べる)。
     /// 機体の鍵の ID (`alarm:<fingerprint>`) で絞ると、その鍵に結び付いた hub の ID の行も返す。
     /// `machine_id` は hub の ID の行を、結び付いた鍵の ID (最後に見えたもの) に畳む。dev の軸は跨がない。
-    /// 列 `measurement_id` で結ばれた点呼 (同じ測定に複数あれば新しい方) の区分・確定の方法・場所も返す
+    /// 列 `measurement_id` で結ばれた点呼 (同じ測定に複数あれば新しい方) の区分・確定の方法・場所と、点呼の id・状態も返す
+    /// (運行管理者の画面が行から点呼を中断・再開・取消するため)
     /// (打刻の一覧 [`crate::timecard`] と同じ結び方。結ばれていなければ NULL)。
     /// 結ばれた測定の状態 (`started` / `completed` …) も返す (点呼まで進まなかった回を画面が「未完了」と出すため)
     pub const LIST: &str = "SELECT h.id, h.tenant_id, h.device_id, h.kind, h.payload, h.seq, h.session_id, \
                 h.via_device_id, COALESCE(link.key_id, h.device_id) AS machine_id, h.recorded_at, h.created_at, \
-                ts.tenko_method, ts.manager_judgment_method, ts.location, ms.status \
+                ts.tenko_method, ts.manager_judgment_method, ts.location, ms.status, ts.id, ts.status \
            FROM alc_api.hub_measurements h \
            LEFT JOIN alc_api.measurements ms ON ms.tenant_id = h.tenant_id AND ms.id = h.measurement_id \
            LEFT JOIN LATERAL ( \
@@ -138,7 +140,7 @@ pub mod sql {
                  ORDER BY l.created_at DESC LIMIT 1 \
            ) link ON true \
            LEFT JOIN LATERAL ( \
-                SELECT s.tenko_method, s.manager_judgment_method, s.location FROM alc_api.tenko_sessions s \
+                SELECT s.id, s.status, s.tenko_method, s.manager_judgment_method, s.location FROM alc_api.tenko_sessions s \
                  WHERE s.tenant_id = h.tenant_id AND s.is_dev = h.is_dev AND s.measurement_id = h.measurement_id \
                  ORDER BY s.created_at DESC, s.id DESC LIMIT 1 \
            ) ts ON true \
@@ -151,6 +153,9 @@ pub mod sql {
             AND ($4::text IS NULL OR h.session_id = $4) \
             AND ($5::timestamptz IS NULL OR h.created_at >= $5) \
             AND ($6::timestamptz IS NULL OR h.created_at <= $6) \
+            AND ($9::uuid IS NULL OR COALESCE(link.key_id, h.device_id) IN ( \
+                 SELECT d.device_id FROM alc_api.tenko_office_devices d \
+                  WHERE d.tenant_id = h.tenant_id AND d.office_id = $9)) \
           ORDER BY h.created_at DESC, h.id DESC \
           LIMIT $7 OFFSET $8";
 }
@@ -220,6 +225,10 @@ pub struct HubMeasurement {
     pub tenko_location: Option<String>,
     /// 結ばれた測定の状態 (`measurements.status`)。測定に結ばれていなければ null
     pub measurement_status: Option<String>,
+    /// 結ばれた点呼の id (`tenko_sessions.id`)。点呼に結ばれていなければ null
+    pub tenko_session_id: Option<Uuid>,
+    /// 結ばれた点呼の状態 (`tenko_sessions.status`)。点呼に結ばれていなければ null
+    pub tenko_session_status: Option<String>,
 }
 
 impl TxOutput for HubMeasurement {}
@@ -232,6 +241,8 @@ pub struct HubMeasurementFilter {
     pub session_id: Option<String>,
     pub from: Option<DateTime<Utc>>,
     pub to: Option<DateTime<Utc>>,
+    /// 点呼の営業所 (`tenko_offices.id`) に所属する機体の鍵の行だけにする
+    pub office_id: Option<Uuid>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -408,6 +419,8 @@ fn measurement(r: &Row) -> HubMeasurement {
         manager_judgment_method: r.get(12),
         tenko_location: r.get(13),
         measurement_status: r.get(14),
+        tenko_session_id: r.get(15),
+        tenko_session_status: r.get(16),
     }
 }
 
@@ -436,6 +449,7 @@ pub async fn list(
                         (&filter.to, Type::TIMESTAMPTZ),
                         (&fetch, Type::INT8),
                         (&offset, Type::INT8),
+                        (&filter.office_id, Type::UUID),
                     ],
                 )
                 .await?;
