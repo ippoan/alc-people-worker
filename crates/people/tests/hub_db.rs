@@ -712,14 +712,14 @@ async fn list_filters_by_office() {
         }
     };
     assert_eq!(
-        devices(format!("office_id={}", offices[0])).await,
+        devices(format!("?office_id={}", offices[0])).await,
         vec!["alarm:aaaaaaaaaaaaaaaa", "hub-a"]
     );
     assert_eq!(
-        devices(format!("office_id={}", offices[1])).await,
+        devices(format!("?office_id={}", offices[1])).await,
         vec!["alarm:bbbbbbbbbbbbbbbb"]
     );
-    assert!(devices(format!("office_id={}", Uuid::new_v4()))
+    assert!(devices(format!("?office_id={}", Uuid::new_v4()))
         .await
         .is_empty());
     assert_eq!(devices(String::new()).await.len(), 4);
