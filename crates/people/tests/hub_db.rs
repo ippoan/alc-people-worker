@@ -540,9 +540,10 @@ async fn list_filters_and_links_keys() {
         (json!(1), json!(0))
     );
 
-    // 400: 知らない kind・session_id の形・from > to
+    // 400: 知らない kind (除く kind も)・session_id の形・from > to
     for q in [
         "?kind=unknown",
+        "?exclude_kind=unknown",
         "?session_id=a%20b",
         "?from=2026-02-01T00:00:00Z&to=2026-01-01T00:00:00Z",
     ] {
@@ -723,6 +724,37 @@ async fn list_filters_by_office() {
         .await
         .is_empty());
     assert_eq!(devices(String::new()).await.len(), 4);
+
+    // 全体の件数はページを問わず、同じ絞り込みで数える (除く kind・営業所も効く)。
+    // 点呼の数は同じ session_id を 1 回に畳む (無い測定は 1 件で 1 回)
+    for body in [
+        in_session(m("hub-none", "temperature", 2, json!({}))),
+        in_session(m("hub-none", "license", 3, json!({}))),
+    ] {
+        assert_eq!(post(&app, t, body, false).await.status, 201);
+    }
+    let totals = |q: String| {
+        let app = &app;
+        async move {
+            let b = get(app, t, &q, false).await.json();
+            (
+                b["items"].as_array().unwrap().len(),
+                b["total"].as_i64().unwrap(),
+                b["total_sessions"].as_i64().unwrap(),
+                b["has_more"].as_bool().unwrap(),
+            )
+        }
+    };
+    assert_eq!(totals("?limit=1".into()).await, (1, 6, 5, true));
+    assert_eq!(totals("?limit=1&offset=5".into()).await, (1, 6, 5, false));
+    assert_eq!(
+        totals("?exclude_kind=temperature".into()).await,
+        (4, 4, 4, false)
+    );
+    assert_eq!(
+        totals(format!("?office_id={}&limit=1", offices[0])).await,
+        (1, 2, 2, true)
+    );
 }
 
 #[tokio::test]

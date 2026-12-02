@@ -3,8 +3,8 @@
 //!
 //! - `POST /hub/measurements` (201) — 測定の取り込み (配列でも 1 件でも。1〜500 件)。cf-alc-recorder が auth-worker の
 //!   内部用の proxy から呼ぶ。同じ (tenant, 端末, 連番, dev の軸) の再送は数えるだけで入れない (`duplicates`)
-//! - `GET /hub/measurements` (`?device_id=&kind=&session_id=&from=&to=&office_id=&limit=&offset=`) — 一覧 (受信の新しい順。
-//!   総数は返さず、1 件多く引いて `has_more` だけ返す)。alc-app の画面と auth-worker の MCP (試験記録) が呼ぶ
+//! - `GET /hub/measurements` (`?device_id=&kind=&exclude_kind=&session_id=&from=&to=&office_id=&limit=&offset=`) — 一覧 (受信の新しい順。
+//!   1 件多く引いて `has_more` を返し、同じ絞り込みの全体の件数 `total`・点呼に畳んだ数 `total_sessions` も返す)。alc-app の画面と auth-worker の MCP (試験記録) が呼ぶ
 //!
 //! 打刻 (`kind = "timecard"`) は、取り込みの時点でカードを社員に解決し、payload の `employee_id` に凍結する
 //! (打刻の一覧 [`crate::timecard`] はこの値を読む。後からカードを付け替えても過去の打刻は動かない)。
@@ -120,30 +120,18 @@ pub mod sql {
                 AND m.is_dev = (coalesce(current_setting('app.device_dev', true), '') = '1'))) \
          ON CONFLICT (tenant_id, device_id, seq, is_dev) DO NOTHING";
 
-    /// 一覧 (受信の新しい順、1 件多く引く)。$1 tenant_id / $2 device_id / $3 kind / $4 session_id / $5 from / $6 to /
-    /// $9 office_id (どれも NULL なら絞らない) / $7 件数 / $8 飛ばす件数。
-    /// 営業所で絞ると、その営業所に所属する機体の鍵 (`tenko_office_devices`) の行だけ返す (鍵は `machine_id` で比べる)。
+    /// 一覧と件数で共通の絞り込み (`h` = 測定、`link` = hub の ID を結び付いた機体の鍵に畳んだもの)。
+    /// $1 tenant_id / $2 device_id / $3 kind / $4 session_id / $5 from / $6 to / $7 office_id / $8 除く kind
+    /// (どれも NULL なら絞らない)。
     /// 機体の鍵の ID (`alarm:<fingerprint>`) で絞ると、その鍵に結び付いた hub の ID の行も返す。
-    /// `machine_id` は hub の ID の行を、結び付いた鍵の ID (最後に見えたもの) に畳む。dev の軸は跨がない。
-    /// 列 `measurement_id` で結ばれた点呼 (同じ測定に複数あれば新しい方) の区分・確定の方法・場所と、点呼の id・状態も返す
-    /// (運行管理者の画面が行から点呼を中断・再開・取消するため)
-    /// (打刻の一覧 [`crate::timecard`] と同じ結び方。結ばれていなければ NULL)。
-    /// 結ばれた測定の状態 (`started` / `completed` …) も返す (点呼まで進まなかった回を画面が「未完了」と出すため)
-    pub const LIST: &str = "SELECT h.id, h.tenant_id, h.device_id, h.kind, h.payload, h.seq, h.session_id, \
-                h.via_device_id, COALESCE(link.key_id, h.device_id) AS machine_id, h.recorded_at, h.created_at, \
-                ts.tenko_method, ts.manager_judgment_method, ts.location, ms.status, ts.id, ts.status \
-           FROM alc_api.hub_measurements h \
-           LEFT JOIN alc_api.measurements ms ON ms.tenant_id = h.tenant_id AND ms.id = h.measurement_id \
+    /// 営業所で絞ると、その営業所に所属する機体の鍵 (`tenko_office_devices`) の行だけ返す (鍵は `machine_id` で比べる)。
+    /// 除く kind は点呼の画面が打刻 (`timecard`) を外すため (外した後の件数を数えられるよう API 側で落とす)
+    const FILTERED: &str = " FROM alc_api.hub_measurements h \
            LEFT JOIN LATERAL ( \
                 SELECT l.device_id AS key_id FROM alc_api.hub_measurements l \
                  WHERE l.tenant_id = h.tenant_id AND l.is_dev = h.is_dev AND l.via_device_id = h.device_id \
                  ORDER BY l.created_at DESC LIMIT 1 \
            ) link ON true \
-           LEFT JOIN LATERAL ( \
-                SELECT s.id, s.status, s.tenko_method, s.manager_judgment_method, s.location FROM alc_api.tenko_sessions s \
-                 WHERE s.tenant_id = h.tenant_id AND s.is_dev = h.is_dev AND s.measurement_id = h.measurement_id \
-                 ORDER BY s.created_at DESC, s.id DESC LIMIT 1 \
-           ) ts ON true \
           WHERE h.tenant_id = $1 \
             AND ($2::text IS NULL OR h.device_id = $2 OR h.device_id IN ( \
                  SELECT l.via_device_id FROM alc_api.hub_measurements l \
@@ -153,11 +141,39 @@ pub mod sql {
             AND ($4::text IS NULL OR h.session_id = $4) \
             AND ($5::timestamptz IS NULL OR h.created_at >= $5) \
             AND ($6::timestamptz IS NULL OR h.created_at <= $6) \
-            AND ($9::uuid IS NULL OR COALESCE(link.key_id, h.device_id) IN ( \
+            AND ($7::uuid IS NULL OR COALESCE(link.key_id, h.device_id) IN ( \
                  SELECT d.device_id FROM alc_api.tenko_office_devices d \
-                  WHERE d.tenant_id = h.tenant_id AND d.office_id = $9)) \
+                  WHERE d.tenant_id = h.tenant_id AND d.office_id = $7)) \
+            AND ($8::text IS NULL OR h.kind <> $8)";
+
+    /// 一覧 (受信の新しい順、1 件多く引く)。絞り込みは [`FILTERED`] / $9 件数 / $10 飛ばす件数。
+    /// `machine_id` は hub の ID の行を、結び付いた鍵の ID (最後に見えたもの) に畳む。dev の軸は跨がない。
+    /// 列 `measurement_id` で結ばれた点呼 (同じ測定に複数あれば新しい方) の区分・確定の方法・場所と、点呼の id・状態も返す
+    /// (打刻の一覧 [`crate::timecard`] と同じ結び方。結ばれていなければ NULL。運行管理者の画面が行から点呼を中断・再開・取消する)。
+    /// 結ばれた測定の状態 (`started` / `completed` …) も返す (点呼まで進まなかった回を画面が「未完了」と出すため)
+    pub const LIST: &str = const_format::concatcp!(
+        "SELECT h.id, h.tenant_id, h.device_id, h.kind, h.payload, h.seq, h.session_id, \
+                h.via_device_id, COALESCE(h.key_id, h.device_id) AS machine_id, h.recorded_at, h.created_at, \
+                ts.tenko_method, ts.manager_judgment_method, ts.location, ms.status, ts.id, ts.status \
+           FROM (SELECT h.*, link.key_id",
+        FILTERED,
+        ") h \
+           LEFT JOIN alc_api.measurements ms ON ms.tenant_id = h.tenant_id AND ms.id = h.measurement_id \
+           LEFT JOIN LATERAL ( \
+                SELECT s.id, s.status, s.tenko_method, s.manager_judgment_method, s.location FROM alc_api.tenko_sessions s \
+                 WHERE s.tenant_id = h.tenant_id AND s.is_dev = h.is_dev AND s.measurement_id = h.measurement_id \
+                 ORDER BY s.created_at DESC, s.id DESC LIMIT 1 \
+           ) ts ON true \
           ORDER BY h.created_at DESC, h.id DESC \
-          LIMIT $7 OFFSET $8";
+          LIMIT $9 OFFSET $10"
+    );
+
+    /// 絞り込み ([`FILTERED`]) に当たる測定の件数と、1 回の点呼 (同じ session_id。無い測定は 1 件で 1 回) に畳んだ数
+    /// (画面が「全 N 件 (M 点呼)」と出す)
+    pub const COUNT: &str = const_format::concatcp!(
+        "SELECT COUNT(*), COUNT(DISTINCT COALESCE(h.session_id, h.id::text))",
+        FILTERED
+    );
 }
 
 // --- 本文と行 (rust の alc_core::models の写し。JSON の形は同じ) ---
@@ -243,6 +259,8 @@ pub struct HubMeasurementFilter {
     pub to: Option<DateTime<Utc>>,
     /// 点呼の営業所 (`tenko_offices.id`) に所属する機体の鍵の行だけにする
     pub office_id: Option<Uuid>,
+    /// この kind を除く (点呼の画面が打刻を外す)。kind と同じ allowlist で検査する
+    pub exclude_kind: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -254,7 +272,22 @@ pub struct ListResponse {
     pub limit: i64,
     pub offset: i64,
     pub has_more: bool,
+    /// 絞り込みに当たる測定の件数 (ページを問わない全体)
+    pub total: i64,
+    /// 同じ絞り込みを 1 回の点呼 (session_id) に畳んだ数
+    pub total_sessions: i64,
 }
+
+/// 一覧の 1 ページと全体の件数 ([`list`] の戻り値)
+#[derive(Debug)]
+pub struct ListPage {
+    /// `limit + 1` 件まで (次のページの有無を見るため)
+    pub items: Vec<HubMeasurement>,
+    pub total: i64,
+    pub total_sessions: i64,
+}
+
+impl TxOutput for ListPage {}
 
 // --- 検査 (rust と同じ) ---
 
@@ -424,7 +457,7 @@ fn measurement(r: &Row) -> HubMeasurement {
     }
 }
 
-/// 一覧 ([`sql::LIST`]。`limit + 1` 件まで返す)
+/// 一覧 ([`sql::LIST`]。`limit + 1` 件まで返す) と、同じ絞り込みの全体の件数 ([`sql::COUNT`])
 pub async fn list(
     pg: &mut PgClient,
     tenant_id: Uuid,
@@ -432,28 +465,31 @@ pub async fn list(
     filter: HubMeasurementFilter,
     limit: i64,
     offset: i64,
-) -> Result<Vec<HubMeasurement>, Error> {
+) -> Result<ListPage, Error> {
     let fetch = limit + 1;
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
-            let rows = tx
-                .query_typed(
-                    sql::LIST,
-                    &[
-                        (&tenant_id, Type::UUID),
-                        (&filter.device_id, Type::TEXT),
-                        (&filter.kind, Type::TEXT),
-                        (&filter.session_id, Type::TEXT),
-                        (&filter.from, Type::TIMESTAMPTZ),
-                        (&filter.to, Type::TIMESTAMPTZ),
-                        (&fetch, Type::INT8),
-                        (&offset, Type::INT8),
-                        (&filter.office_id, Type::UUID),
-                    ],
-                )
-                .await?;
-            Ok(rows.iter().map(measurement).collect())
+            let filter_params: [(&(dyn ToSql + Sync), Type); 8] = [
+                (&tenant_id, Type::UUID),
+                (&filter.device_id, Type::TEXT),
+                (&filter.kind, Type::TEXT),
+                (&filter.session_id, Type::TEXT),
+                (&filter.from, Type::TIMESTAMPTZ),
+                (&filter.to, Type::TIMESTAMPTZ),
+                (&filter.office_id, Type::UUID),
+                (&filter.exclude_kind, Type::TEXT),
+            ];
+            let mut list_params = filter_params.to_vec();
+            list_params.push((&fetch, Type::INT8));
+            list_params.push((&offset, Type::INT8));
+            let rows = tx.query_typed(sql::LIST, &list_params).await?;
+            let counts = tx.query_typed(sql::COUNT, &filter_params).await?;
+            Ok(ListPage {
+                items: rows.iter().map(measurement).collect(),
+                total: counts[0].get(0),
+                total_sessions: counts[0].get(1),
+            })
         })
     })
     .await
@@ -554,10 +590,10 @@ async fn list_handler(
     Extension(dev): Extension<DeviceDevSlot>,
     Query(filter): Query<HubMeasurementFilter>,
 ) -> Result<Json<ListResponse>, StatusCode> {
-    let kind_ok = filter
-        .kind
-        .as_deref()
-        .is_none_or(|k| HUB_MEASUREMENT_KINDS.contains(&k));
+    let kind_ok = [&filter.kind, &filter.exclude_kind].iter().all(|k| {
+        k.as_deref()
+            .is_none_or(|k| HUB_MEASUREMENT_KINDS.contains(&k))
+    });
     let range_ok = match (filter.from, filter.to) {
         (Some(from), Some(to)) => from <= to,
         _ => true,
@@ -567,7 +603,11 @@ async fn list_handler(
     }
     let (limit, offset) = clamp_paging(&filter);
     let mut pg = state.pg.lock().await;
-    let mut items = list(&mut pg, tenant_id, dev.get(), filter, limit, offset)
+    let ListPage {
+        mut items,
+        total,
+        total_sessions,
+    } = list(&mut pg, tenant_id, dev.get(), filter, limit, offset)
         .await
         .map_err(|e| state.db_fail("hub list", &e))?;
     let has_more = items.len() as i64 > limit;
@@ -577,6 +617,8 @@ async fn list_handler(
         limit,
         offset,
         has_more,
+        total,
+        total_sessions,
     }))
 }
 
