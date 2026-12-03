@@ -513,7 +513,7 @@ async fn bulk_paths_and_pending_cards() {
     assert_eq!(
         res.json(),
         json!({
-            "created": 1, "updated": 4,
+            "created": 1, "updated": 4, "retire_dates_updated": 0,
             "skipped": [
                 { "code": "A002", "reason": "driver_cd_conflict" },
                 { "code": "A003", "reason": "nfc_id_conflict" },
