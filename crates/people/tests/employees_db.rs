@@ -565,6 +565,79 @@ async fn bulk_paths_and_pending_cards() {
     support::assert_logs_clean(&app, &[]);
 }
 
+/// 1 人の退職日 (文字列。NULL は None)
+async fn retire_date(id: Uuid) -> Option<String> {
+    admin()
+        .await
+        .query_one(
+            "SELECT retire_date::TEXT FROM alc_api.employees WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// 退職日は送られたときだけ書く (送られなければ今の値を保つ、null は消す)。更新・社員番号の付与・新規のどの経路でも書き、
+/// 一覧が返す
+#[tokio::test]
+async fn bulk_retire_date_only_when_sent() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let set = employee_with(t, "退職 一郎", Some("R001"), None).await;
+    let kept = employee_with(t, "据置 二郎", Some("R002"), None).await;
+    let cleared = employee_with(t, "復職 三郎", Some("R003"), None).await;
+    let assigned = employee_with(t, "付与 四郎", None, Some(NFC_A)).await;
+    exec(
+        "UPDATE alc_api.employees SET retire_date = '2020-01-31' WHERE id = ANY($1)",
+        &[&vec![kept, cleared]],
+    )
+    .await;
+
+    let got = bulk(
+        &app,
+        t,
+        json!([
+            { "code": "R001", "name": "退職 一郎", "retire_date": "2023-02-27" },
+            { "code": "R002", "name": "据置 二郎" },
+            { "code": "R003", "name": "復職 三郎", "retire_date": null },
+            { "code": "R004", "name": "付与 四郎", "nfc_id": NFC_A, "retire_date": "2022-10-02" },
+            { "code": "R005", "name": "新規 五郎", "retire_date": "2024-03-31" },
+        ]),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    assert_eq!(retire_date(set).await.as_deref(), Some("2023-02-27"));
+    assert_eq!(retire_date(kept).await.as_deref(), Some("2020-01-31"));
+    assert_eq!(retire_date(cleared).await, None);
+    assert_eq!(retire_date(assigned).await.as_deref(), Some("2022-10-02"));
+    let created: Uuid = admin()
+        .await
+        .query_one(
+            "SELECT id FROM alc_api.employees WHERE tenant_id = $1 AND code = 'R005'",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(retire_date(created).await.as_deref(), Some("2024-03-31"));
+
+    // 一覧は退職日を返す (在籍は null)
+    let list: Value = call(&app, "GET", "/api/employees", Some(t), None)
+        .await
+        .json();
+    let by_code = |code: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["code"] == code)
+            .unwrap()["retire_date"]
+            .clone()
+    };
+    assert_eq!(by_code("R001"), json!("2023-02-27"));
+    assert_eq!(by_code("R003"), Value::Null);
+}
+
 #[tokio::test]
 async fn db_failures_are_500_with_fixed_logs() {
     let app = build(broken_client().await);

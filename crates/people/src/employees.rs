@@ -57,9 +57,20 @@ pub struct Employee {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
+    /// 退職日 (NULL は在籍)。大石は乗務員マスタの同期が一番星の 社員ﾏｽﾀ.退職年月日 から埋める
+    pub retire_date: Option<NaiveDate>,
 }
 
 impl TxOutput for Employee {}
+
+/// 一括取り込みの `retire_date` を「送られていない」と「null (退職日なし)」で分ける。
+/// 送られていなければ `None` (今の値を保つ)、null なら `Some(None)` (消す)、日付なら `Some(Some(d))`
+fn present<'de, D>(d: D) -> Result<Option<Option<NaiveDate>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<NaiveDate>::deserialize(d).map(Some)
+}
 
 fn default_driver() -> Vec<String> {
     vec!["driver".to_owned()]
@@ -124,6 +135,10 @@ pub struct UpsertItem {
     pub nfc_id: Option<String>,
     pub license_issue_date: Option<NaiveDate>,
     pub license_expiry_date: Option<NaiveDate>,
+    /// 退職日。**送られたときだけ**書く (送られていなければ今の値を保つ。null は消す)。
+    /// 一番星に居ない社員の退職日を、知らないまま空で上書きしないため
+    #[serde(default, deserialize_with = "present")]
+    pub retire_date: Option<Option<NaiveDate>>,
 }
 
 /// rust の `EmployeeBulkUpsert`
@@ -176,7 +191,7 @@ pub mod sql {
     /// 応答の列 (`face_embedding` は出さないので読まない)
     pub const COLUMNS: &str = "id, tenant_id, code, nfc_id, name, face_photo_url, face_embedding_at, \
          face_model_version, face_approval_status, face_approved_by, face_approved_at, license_issue_date, \
-         license_expiry_date, role, created_at, updated_at, deleted_at";
+         license_expiry_date, role, created_at, updated_at, deleted_at, retire_date";
 
     pub const INSERT: &str = const_format::concatcp!(
         "INSERT INTO alc_api.employees (tenant_id, code, nfc_id, name, role) \
@@ -327,6 +342,10 @@ pub mod sql {
     pub const LINK_PENDING_CARDS: &str = "UPDATE alc_api.timecard_cards \
          SET employee_id = $3, pending_employee_code = NULL \
          WHERE tenant_id = $1 AND pending_employee_code = $2 AND employee_id IS NULL";
+
+    /// 一括取り込みで退職日が送られた社員の退職日を書く (送られなかった社員は触らない)
+    pub const BULK_SET_RETIRE_DATE: &str =
+        "UPDATE alc_api.employees SET retire_date = $3 WHERE tenant_id = $1 AND id = $2";
 }
 
 /// 応答の 1 行 ([`sql::COLUMNS`] の順)
@@ -349,7 +368,29 @@ pub fn employee(r: &Row) -> Employee {
         created_at: r.get(14),
         updated_at: r.get(15),
         deleted_at: r.get(16),
+        retire_date: r.get(17),
     }
+}
+
+/// 一括の 1 件で退職日が送られていれば書く (更新・社員番号の付与・新規のどの経路でも)
+async fn bulk_set_retire_date(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    item: &UpsertItem,
+    id: Uuid,
+) -> Result<(), Error> {
+    if let Some(retire_date) = &item.retire_date {
+        tx.execute_typed(
+            sql::BULK_SET_RETIRE_DATE,
+            &[
+                (&tenant_id, Type::UUID),
+                (&id, Type::UUID),
+                (retire_date, Type::DATE),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn face_entry(r: &Row) -> FaceDataEntry {
@@ -654,6 +695,7 @@ async fn bulk_update_existing(
         .await?;
     }
     summary.updated += 1;
+    bulk_set_retire_date(tx, tenant_id, item, id).await?;
     // 社員が居る経路すべてで結ぶ (nfc_id の衝突の経路も)
     link_pending_cards(tx, tenant_id, &item.code, id).await?;
     if nfc_conflict {
@@ -707,6 +749,7 @@ async fn bulk_one(
                 )
                 .await?;
                 summary.updated += 1;
+                bulk_set_retire_date(tx, tenant_id, item, id).await?;
                 // ここで初めて社員番号がこの社員に付く (保留カードは社員番号で待っている)
                 link_pending_cards(tx, tenant_id, &item.code, id).await?;
                 return Ok(());
@@ -734,7 +777,9 @@ async fn bulk_one(
     match inserted {
         Some(r) => {
             summary.created += 1;
-            link_pending_cards(tx, tenant_id, &item.code, r.get(0)).await?;
+            let id: Uuid = r.get(0);
+            bulk_set_retire_date(tx, tenant_id, item, id).await?;
+            link_pending_cards(tx, tenant_id, &item.code, id).await?;
         }
         None => skip(summary, &item.code, "unique_violation"),
     }
@@ -989,6 +1034,7 @@ mod tests {
             nfc_id: nfc.map(str::to_owned),
             license_issue_date: None,
             license_expiry_date: None,
+            retire_date: None,
         }
     }
 
