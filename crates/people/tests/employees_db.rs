@@ -684,7 +684,7 @@ async fn bulk_retire_dates_for_employees_outside_items() {
     assert_eq!(created, 0);
 
     // 検証: 多すぎる / 社員番号・氏名が空
-    let many: Vec<Value> = (0..2001)
+    let many: Vec<Value> = (0..5001)
         .map(|i| json!({ "code": format!("Y{i}"), "name": "x", "retire_date": null }))
         .collect();
     let item = json!([{ "code": "X100", "name": "取り込み 四郎" }]);

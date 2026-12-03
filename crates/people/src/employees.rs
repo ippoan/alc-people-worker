@@ -164,7 +164,7 @@ pub struct RetireDateItem {
 }
 
 /// 1 回で送れる退職日の件数の上限
-pub const MAX_RETIRE_DATES: usize = 2000;
+pub const MAX_RETIRE_DATES: usize = 5000;
 
 /// 退職日だけの 1 件の検証 (社員番号・氏名が空でなく長すぎない)
 pub fn validate_retire_date_item(idx: usize, item: &RetireDateItem) -> Result<(), String> {
