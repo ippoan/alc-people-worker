@@ -145,6 +145,36 @@ pub struct UpsertItem {
 #[derive(Debug, Deserialize)]
 pub struct BulkUpsert {
     pub items: Vec<UpsertItem>,
+    /// 退職日だけを書く社員 (乗務員マスタ = theearth に居ない社員の分。一番星の 社員ﾏｽﾀ から)。
+    /// **既に居る社員だけ**を、社員番号と氏名で当てて書く (新しく作らない・ほかの列は触らない)
+    #[serde(default)]
+    pub retire_dates: Vec<RetireDateItem>,
+}
+
+/// 退職日だけを書く 1 件
+#[derive(Debug, Clone, Deserialize)]
+pub struct RetireDateItem {
+    pub code: String,
+    /// 空白を除いた氏名。alc の氏名 (空白を除く) がこれで始まる社員にだけ当てる
+    /// (一番星はグループの会社をまとめて持つので、別の会社の同じ番号の人に当てない。
+    /// alc の氏名には「(2023.2.27退職)」が付くことがあるので完全一致にはしない)
+    pub name: String,
+    /// null は在籍
+    pub retire_date: Option<NaiveDate>,
+}
+
+/// 1 回で送れる退職日の件数の上限
+pub const MAX_RETIRE_DATES: usize = 5000;
+
+/// 退職日だけの 1 件の検証 (社員番号・氏名が空でなく長すぎない)
+pub fn validate_retire_date_item(idx: usize, item: &RetireDateItem) -> Result<(), String> {
+    if item.code.trim().is_empty() || item.code.len() > MAX_CODE_LEN {
+        return Err(format!("retire_dates[{idx}].code が不正です"));
+    }
+    if item.name.trim().is_empty() || item.name.len() > MAX_NAME_LEN {
+        return Err(format!("retire_dates[{idx}].name が不正です"));
+    }
+    Ok(())
 }
 
 /// rust の `EmployeeUpsertSkipped` (reason は `nfc_id_conflict` / `driver_cd_conflict` / `unique_violation`)
@@ -160,6 +190,8 @@ pub struct UpsertSummary {
     pub created: usize,
     pub updated: usize,
     pub skipped: Vec<Skipped>,
+    /// `retire_dates` で退職日が変わった社員の数
+    pub retire_dates_updated: u64,
 }
 
 impl TxOutput for UpsertSummary {}
@@ -344,6 +376,12 @@ pub mod sql {
          WHERE tenant_id = $1 AND pending_employee_code = $2 AND employee_id IS NULL";
 
     /// 一括取り込みで退職日が送られた社員の退職日を書く (送られなかった社員は触らない)
+    /// `retire_dates` の 1 件: 社員番号と氏名 (空白を除いて前方一致) が合う社員の退職日を、変わるときだけ書く
+    pub const RETIRE_DATE_BY_CODE: &str = "UPDATE alc_api.employees SET retire_date = $4, updated_at = NOW() \
+         WHERE tenant_id = $1 AND code = $2 \
+         AND starts_with(regexp_replace(name, '[[:space:]　]', '', 'g'), regexp_replace($3, '[[:space:]　]', '', 'g')) \
+         AND retire_date IS DISTINCT FROM $4";
+
     pub const BULK_SET_RETIRE_DATE: &str =
         "UPDATE alc_api.employees SET retire_date = $3 WHERE tenant_id = $1 AND id = $2";
 }
@@ -791,12 +829,26 @@ pub async fn bulk_upsert(
     pg: &mut PgClient,
     tenant_id: Uuid,
     items: Vec<UpsertItem>,
+    retire_dates: Vec<RetireDateItem>,
 ) -> Result<UpsertSummary, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let mut summary = UpsertSummary::default();
             for item in &items {
                 bulk_one(tx, tenant_id, item, &mut summary).await?;
+            }
+            for r in &retire_dates {
+                summary.retire_dates_updated += tx
+                    .execute_typed(
+                        sql::RETIRE_DATE_BY_CODE,
+                        &[
+                            (&tenant_id, Type::UUID),
+                            (&r.code, Type::TEXT),
+                            (&r.name, Type::TEXT),
+                            (&r.retire_date, Type::DATE),
+                        ],
+                    )
+                    .await?;
             }
             Ok(summary)
         })
@@ -1011,8 +1063,17 @@ async fn bulk_handler(
     for (idx, item) in b.items.iter().enumerate() {
         validate_bulk_item(idx, item).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     }
+    if b.retire_dates.len() > MAX_RETIRE_DATES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "retire_dates が多すぎます".to_owned(),
+        ));
+    }
+    for (idx, item) in b.retire_dates.iter().enumerate() {
+        validate_retire_date_item(idx, item).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    }
     let mut pg = state.pg.lock().await;
-    bulk_upsert(&mut pg, tenant_id, b.items)
+    bulk_upsert(&mut pg, tenant_id, b.items, b.retire_dates)
         .await
         .map(Json)
         .map_err(|e| {

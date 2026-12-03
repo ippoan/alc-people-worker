@@ -513,7 +513,7 @@ async fn bulk_paths_and_pending_cards() {
     assert_eq!(
         res.json(),
         json!({
-            "created": 1, "updated": 4,
+            "created": 1, "updated": 4, "retire_dates_updated": 0,
             "skipped": [
                 { "code": "A002", "reason": "driver_cd_conflict" },
                 { "code": "A003", "reason": "nfc_id_conflict" },
@@ -636,6 +636,89 @@ async fn bulk_retire_date_only_when_sent() {
     };
     assert_eq!(by_code("R001"), json!("2023-02-27"));
     assert_eq!(by_code("R003"), Value::Null);
+}
+
+/// `retire_dates` は既に居る社員の退職日だけを、社員番号と氏名 (空白を除いて前方一致) で当てて書く。
+/// 新しく作らない・氏名が合わなければ書かない・変わらなければ数えない
+#[tokio::test]
+async fn bulk_retire_dates_for_employees_outside_items() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let outside = employee_with(t, "外部 一郎(2023.2.27退職)", Some("X001"), None).await;
+    let other_company = employee_with(t, "別社 二郎", Some("X002"), None).await;
+    let unchanged = employee_with(t, "同じ 三郎", Some("X003"), None).await;
+    exec(
+        "UPDATE alc_api.employees SET retire_date = '2021-01-31' WHERE id = $1",
+        &[&unchanged],
+    )
+    .await;
+
+    let body = bulk_with(
+        &app,
+        t,
+        json!({
+            "items": [{ "code": "X100", "name": "取り込み 四郎" }],
+            "retire_dates": [
+                { "code": "X001", "name": "外部一郎", "retire_date": "2023-02-27" },
+                { "code": "X002", "name": "同番 他人", "retire_date": "2020-01-01" },
+                { "code": "X003", "name": "同じ　三郎", "retire_date": "2021-01-31" },
+                { "code": "X999", "name": "居ない 五郎", "retire_date": "2019-03-31" },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(body.status, 200);
+    assert_eq!(body.json()["retire_dates_updated"], json!(1));
+    assert_eq!(retire_date(outside).await.as_deref(), Some("2023-02-27"));
+    assert_eq!(retire_date(other_company).await, None);
+    assert_eq!(retire_date(unchanged).await.as_deref(), Some("2021-01-31"));
+    let created: i64 = admin()
+        .await
+        .query_one(
+            "SELECT count(*) FROM alc_api.employees WHERE tenant_id = $1 AND code = 'X999'",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(created, 0);
+
+    // 検証: 多すぎる / 社員番号・氏名が空
+    let many: Vec<Value> = (0..5001)
+        .map(|i| json!({ "code": format!("Y{i}"), "name": "x", "retire_date": null }))
+        .collect();
+    let item = json!([{ "code": "X100", "name": "取り込み 四郎" }]);
+    let too_many = bulk_with(&app, t, json!({ "items": item, "retire_dates": many })).await;
+    assert_eq!(too_many.status, 400);
+    assert_eq!(
+        String::from_utf8(too_many.body).unwrap(),
+        "retire_dates が多すぎます"
+    );
+    for (bad, msg) in [
+        (
+            json!({ "code": " ", "name": "x", "retire_date": null }),
+            "retire_dates[0].code が不正です",
+        ),
+        (
+            json!({ "code": "X1", "name": "", "retire_date": null }),
+            "retire_dates[0].name が不正です",
+        ),
+    ] {
+        let got = bulk_with(&app, t, json!({ "items": item, "retire_dates": [bad] })).await;
+        assert_eq!(got.status, 400);
+        assert_eq!(String::from_utf8(got.body).unwrap(), msg);
+    }
+}
+
+async fn bulk_with(app: &support::App, t: Uuid, body: Value) -> support::Got {
+    call(
+        app,
+        "PUT",
+        "/api/employees/bulk-by-code",
+        Some(t),
+        Some(body),
+    )
+    .await
 }
 
 #[tokio::test]
