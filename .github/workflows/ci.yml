@@ -79,7 +79,7 @@ jobs:
           awk '/Running tests\/timecard_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/people-test.txt" \
             | grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored'
           awk '/Running tests\/employees_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/people-test.txt" \
-            | grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored'
+            | grep -Eq '^test result: ok\. 8 passed; 0 failed; 0 ignored'
           awk '/Running tests\/hub_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/people-test.txt" \
             | grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored'
           # -p を付けないと直下の package (worker) だけが対象になり、報告が空になる

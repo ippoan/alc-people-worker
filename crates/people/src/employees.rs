@@ -10,6 +10,9 @@
 //! - `POST /employees/lookup` — 免許証番号から在籍の社員 (読み取り専用。番号を URL に載せない)
 //! - `GET /employees/by-code/{code}` — 社員番号から在籍の社員
 //! - `PUT /employees/bulk-by-code` — 乗務員マスタの一括取り込み (1〜500 件。衝突は 1 件ずつ skip して 200)
+//! - `POST /employees/inspection` — アルコール検知器の点検で測定の名義にする社員 (社員番号 [`INSPECTION_CODE`])。
+//!   在籍の社員が居ればそれを、居なければ [`INSPECTION_NAME`] で作って返す (200。どのテナントでも点検を始められるように)。
+//!   キオスクの鍵で呼ぶ口なので、作れるのはこの 1 人だけ (社員番号・名前・役割を body で受けない)
 //!
 //! rust との違い: SQL に tenant_id を明示した (rust は RLS 任せの文もあった)。
 //! ★ **`nfc_id` は応答の外 (ログ) に出さない** (照会の口の呼び手は端末の鍵で、応答がログに写る)。
@@ -34,6 +37,9 @@ const MAX_CODE_LEN: usize = 64;
 const MAX_NAME_LEN: usize = 200;
 /// 顔の embedding の次元 (Human.js の faceres モデル)
 const FACE_EMBEDDING_DIM: usize = 1024;
+/// 点検用の社員の社員番号と名前 (全テナント共通。検知メールの件名に名前が出る)
+pub const INSPECTION_CODE: &str = "99999";
+pub const INSPECTION_NAME: &str = "点検用";
 /// 一意の制約 (同じ tenant の同じ社員番号)。更新でこれに当たったら 409
 const CODE_UNIQUE_CONSTRAINT: &str = "idx_employees_code";
 
@@ -262,6 +268,17 @@ pub mod sql {
         COLUMNS
     );
 
+    /// 点検用の社員: 在籍の社員番号 $2 が居ればその行、居なければ名前 $3・役割 driver で作った行 (どちらか 1 行)
+    pub const ENSURE_INSPECTION: &str = const_format::concatcp!(
+        "WITH found AS (SELECT ",
+        COLUMNS,
+        " FROM alc_api.employees WHERE tenant_id = $1 AND code = $2 AND deleted_at IS NULL LIMIT 1), \
+         ins AS (INSERT INTO alc_api.employees (tenant_id, code, name, role) \
+             SELECT $1, $2, $3, ARRAY['driver']::text[] WHERE NOT EXISTS (SELECT 1 FROM found) RETURNING ",
+        COLUMNS,
+        ") SELECT * FROM found UNION ALL SELECT * FROM ins"
+    );
+
     pub const DELETE: &str = "UPDATE alc_api.employees SET deleted_at = NOW(), updated_at = NOW() \
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
 
@@ -463,6 +480,26 @@ async fn one(
                 .query_typed_opt(sql, &[(&tenant_id, Type::UUID), (&id, Type::UUID)])
                 .await?;
             Ok(row.as_ref().map(employee))
+        })
+    })
+    .await
+}
+
+/// 点検用の社員を引き、居なければ作る ([`sql::ENSURE_INSPECTION`])
+pub async fn ensure_inspection(pg: &mut PgClient, tenant_id: Uuid) -> Result<Employee, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let row = tx
+                .query_typed_one(
+                    sql::ENSURE_INSPECTION,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&INSPECTION_CODE, Type::TEXT),
+                        (&INSPECTION_NAME, Type::TEXT),
+                    ],
+                )
+                .await?;
+            Ok(employee(&row))
         })
     })
     .await
@@ -878,6 +915,7 @@ pub fn router() -> Router<AppState> {
         .route("/employees/lookup", post(lookup_handler))
         .route("/employees/by-code/{code}", get(by_code_handler))
         .route("/employees/bulk-by-code", put(bulk_handler))
+        .route("/employees/inspection", post(inspection_handler))
 }
 
 type One = Result<Json<Employee>, StatusCode>;
@@ -1049,6 +1087,15 @@ async fn by_code_handler(
     let mut pg = state.pg.lock().await;
     let r = one_by(&mut pg, tenant_id, sql::GET_BY_CODE, code).await;
     found(&state, "employee by-code", r)
+}
+
+async fn inspection_handler(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+) -> One {
+    let mut pg = state.pg.lock().await;
+    let r = ensure_inspection(&mut pg, tenant_id).await.map(Some);
+    found(&state, "employee inspection", r)
 }
 
 /// items が 0 件・上限超え・1 件でも形が不正なら 400 (rust と同じく本文は文字列)。衝突は skip して 200

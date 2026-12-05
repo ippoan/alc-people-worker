@@ -722,6 +722,54 @@ async fn bulk_with(app: &support::App, t: Uuid, body: Value) -> support::Got {
 }
 
 #[tokio::test]
+async fn inspection_employee_is_created_once_per_tenant() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    let uri = "/api/employees/inspection";
+
+    // 居なければ作る (社員番号 99999・名前「点検用」・役割 driver)
+    let first = call(&app, "POST", uri, Some(t), None).await;
+    assert_eq!(first.status, 200);
+    let e = first.json();
+    assert_eq!(e["code"], "99999");
+    assert_eq!(e["name"], "点検用");
+    assert_eq!(e["role"], json!(["driver"]));
+    assert_eq!(e["tenant_id"], t.to_string());
+
+    // 2 回目は同じ人 (増やさない)。社員番号でも引ける
+    let again = call(&app, "POST", uri, Some(t), None).await;
+    assert_eq!(again.status, 200);
+    assert_eq!(again.json()["id"], e["id"]);
+    let by_code = call(&app, "GET", "/api/employees/by-code/99999", Some(t), None).await;
+    assert_eq!(by_code.json()["id"], e["id"]);
+
+    // 別テナントには別の人を作る
+    let o = call(&app, "POST", uri, Some(other), None).await.json();
+    assert_ne!(o["id"], e["id"]);
+    assert_eq!(o["tenant_id"], other.to_string());
+
+    // 既に 99999 の社員が居るテナントでは、その人をそのまま使う (名前を変えない)
+    let t3 = tenant().await;
+    let existing = employee_with(t3, "既存の点検", Some("99999"), None).await;
+    let got = call(&app, "POST", uri, Some(t3), None).await.json();
+    assert_eq!(got["id"], existing.to_string());
+    assert_eq!(got["name"], "既存の点検");
+
+    // 削除済みの 99999 しか居なければ新しく作る
+    let t4 = tenant().await;
+    let deleted = employee_with(t4, "消した点検", Some("99999"), None).await;
+    exec(
+        "UPDATE alc_api.employees SET deleted_at = NOW() WHERE id = $1",
+        &[&deleted],
+    )
+    .await;
+    let fresh = call(&app, "POST", uri, Some(t4), None).await.json();
+    assert_ne!(fresh["id"], deleted.to_string());
+    assert_eq!(fresh["name"], "点検用");
+}
+
+#[tokio::test]
 async fn db_failures_are_500_with_fixed_logs() {
     let app = build(broken_client().await);
     let t = Uuid::new_v4();
@@ -806,6 +854,12 @@ async fn db_failures_are_500_with_fixed_logs() {
             "/api/employees/bulk-by-code".into(),
             Some(json!({ "items": [{ "code": "X", "name": "x" }] })),
             "employee bulk",
+        ),
+        (
+            "POST",
+            "/api/employees/inspection".into(),
+            None,
+            "employee inspection",
         ),
     ];
     for (method, uri, body, stage) in cases {
