@@ -11,7 +11,7 @@
 //! - `GET /employees/by-code/{code}` — 社員番号から在籍の社員
 //! - `PUT /employees/bulk-by-code` — 乗務員マスタの一括取り込み (1〜500 件。衝突は 1 件ずつ skip して 200)
 //! - `POST /employees/inspection` — アルコール検知器の点検で測定の名義にする社員 (社員番号 [`INSPECTION_CODE`])。
-//!   在籍の社員が居ればそれを、居なければ [`INSPECTION_NAME`] で作って返す (200。どのテナントでも点検を始められるように)。
+//!   在籍の社員が居ればそれを、削除済みなら削除を戻して、居なければ [`INSPECTION_NAME`] で作って返す (200。どのテナントでも点検を始められるように)。
 //!   キオスクの鍵で呼ぶ口なので、作れるのはこの 1 人だけ (社員番号・名前・役割を body で受けない)
 //!
 //! rust との違い: SQL に tenant_id を明示した (rust は RLS 任せの文もあった)。
@@ -268,15 +268,20 @@ pub mod sql {
         COLUMNS
     );
 
-    /// 点検用の社員: 在籍の社員番号 $2 が居ればその行、居なければ名前 $3・役割 driver で作った行 (どちらか 1 行)
+    /// 点検用の社員: 社員番号 $2 の行を 1 行返す。在籍ならそのまま、削除済みなら削除を戻し、無ければ名前 $3・役割 driver で作る
+    /// (一意の索引 `idx_employees_code` は削除済みの行も数えるので、削除済みが在るときに作り直すことはできない)
     pub const ENSURE_INSPECTION: &str = const_format::concatcp!(
-        "WITH found AS (SELECT ",
+        "WITH found AS (SELECT id, deleted_at FROM alc_api.employees WHERE tenant_id = $1 AND code = $2 LIMIT 1), \
+         alive AS (SELECT ",
         COLUMNS,
-        " FROM alc_api.employees WHERE tenant_id = $1 AND code = $2 AND deleted_at IS NULL LIMIT 1), \
-         ins AS (INSERT INTO alc_api.employees (tenant_id, code, name, role) \
+        " FROM alc_api.employees WHERE tenant_id = $1 AND id = (SELECT id FROM found WHERE deleted_at IS NULL)), \
+         restored AS (UPDATE alc_api.employees SET deleted_at = NULL, updated_at = NOW() \
+             WHERE tenant_id = $1 AND id = (SELECT id FROM found WHERE deleted_at IS NOT NULL) RETURNING ",
+        COLUMNS,
+        "), ins AS (INSERT INTO alc_api.employees (tenant_id, code, name, role) \
              SELECT $1, $2, $3, ARRAY['driver']::text[] WHERE NOT EXISTS (SELECT 1 FROM found) RETURNING ",
         COLUMNS,
-        ") SELECT * FROM found UNION ALL SELECT * FROM ins"
+        ") SELECT * FROM alive UNION ALL SELECT * FROM restored UNION ALL SELECT * FROM ins"
     );
 
     pub const DELETE: &str = "UPDATE alc_api.employees SET deleted_at = NOW(), updated_at = NOW() \

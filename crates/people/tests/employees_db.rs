@@ -756,7 +756,7 @@ async fn inspection_employee_is_created_once_per_tenant() {
     assert_eq!(got["id"], existing.to_string());
     assert_eq!(got["name"], "既存の点検");
 
-    // 削除済みの 99999 しか居なければ新しく作る
+    // 削除済みの 99999 しか居なければ、その人の削除を戻す (社員番号の一意の索引は削除済みも数えるので作り直せない)
     let t4 = tenant().await;
     let deleted = employee_with(t4, "消した点検", Some("99999"), None).await;
     exec(
@@ -764,9 +764,12 @@ async fn inspection_employee_is_created_once_per_tenant() {
         &[&deleted],
     )
     .await;
-    let fresh = call(&app, "POST", uri, Some(t4), None).await.json();
-    assert_ne!(fresh["id"], deleted.to_string());
-    assert_eq!(fresh["name"], "点検用");
+    let restored = call(&app, "POST", uri, Some(t4), None).await;
+    assert_eq!(restored.status, 200);
+    let restored = restored.json();
+    assert_eq!(restored["id"], deleted.to_string());
+    assert_eq!(restored["deleted_at"], Value::Null);
+    assert!(!row(deleted).await.3, "削除が戻っている");
 }
 
 #[tokio::test]
