@@ -852,6 +852,74 @@ async fn punches_list_and_csv() {
     support::assert_logs_clean(&app, &[]);
 }
 
+/// 一覧は結ばれた測定の状態と中断の理由を返す (Refs ippoan/alc-app#857)。CSV の出力は変わらない
+/// (列は末尾に足しただけで、CSV は位置で読む)
+#[tokio::test]
+async fn punches_carry_measurement_status_and_interrupt_reason() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let emp = employee_with(t, "中断 四郎", Some("P004"), None).await;
+    let done = measurement(t, emp, 0.0, "pass", false).await;
+    let started = measurement(t, emp, 0.0, "pass", false).await;
+    let su = admin().await;
+    su.execute(
+        "UPDATE alc_api.measurements SET status = 'started' WHERE id = $1",
+        &[&started],
+    )
+    .await
+    .unwrap();
+    let payload =
+        |m: Uuid| json!({ "employee_id": emp.to_string(), "measurement_id": m.to_string() });
+    let r_done = hub_row(t, 1, "browser", "timecard", payload(done), 10, false).await;
+    let r_started = hub_row(t, 2, "browser", "timecard", payload(started), 20, false).await;
+    let r_none = hub_row_linked(t, 3, "browser", "timecard", json!({}), 30, false, None).await;
+
+    let csv_text = || async {
+        let csv = call(&app, "GET", "/api/timecard/punches/csv", Some(t), None).await;
+        assert_eq!(csv.status, 200);
+        String::from_utf8(csv.body[3..].to_vec()).unwrap()
+    };
+    let before = csv_text().await;
+
+    // 途中でやめた (画面の PUT と同じ状態にする)
+    su.execute(
+        "UPDATE alc_api.measurements SET status = 'interrupted', interrupt_reason = 'cancel' WHERE id = $1",
+        &[&started],
+    )
+    .await
+    .unwrap();
+
+    let body = call(&app, "GET", "/api/timecard/punches", Some(t), None)
+        .await
+        .json();
+    let punches = body["punches"].as_array().unwrap().clone();
+    let fields = |id: Uuid| {
+        let p = punches.iter().find(|p| p["id"] == id.to_string()).unwrap();
+        (
+            p["measurement_status"].clone(),
+            p["measurement_interrupt_reason"].clone(),
+        )
+    };
+    assert_eq!(fields(r_done), (json!("completed"), json!(null)));
+    assert_eq!(fields(r_started), (json!("interrupted"), json!("cancel")));
+    assert_eq!(fields(r_none), (json!(null), json!(null)));
+
+    // CSV は見出しも行も今までどおり (中断しても変わらない。列の数は見出しと同じ)
+    let after = csv_text().await;
+    assert_eq!(after, before);
+    let lines: Vec<&str> = after.lines().collect();
+    assert_eq!(lines[0], people::timecard::CSV_HEADER.join(","));
+    assert_eq!(lines.len(), 4);
+    for line in &lines[1..] {
+        assert_eq!(
+            line.split(',').count(),
+            people::timecard::CSV_HEADER.len(),
+            "{line}"
+        );
+    }
+    support::assert_logs_clean(&app, &[]);
+}
+
 async fn tenko_session(
     t: Uuid,
     emp: Uuid,
