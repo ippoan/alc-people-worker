@@ -184,6 +184,10 @@ pub struct Punch {
     pub tenko_method: Option<String>,
     /// IT点呼を運行管理者が通話 (`it`) と対面 (`in_person`) のどちらで確定したか
     pub manager_judgment_method: Option<String>,
+    /// 結ばれた測定の状態 (`started` / `completed` / `interrupted`。測定が無ければ None。Refs ippoan/alc-app#857)
+    pub measurement_status: Option<String>,
+    /// 途中でやめた測定の理由 (`cancel` / `left`。中断していなければ None。alc-migrations 232)
+    pub measurement_interrupt_reason: Option<String>,
 }
 
 impl TxOutput for Punch {}
@@ -550,10 +554,12 @@ LEFT JOIN LATERAL (
 ) ts ON true
 "#;
 
+    /// 一覧 (`punch`) と CSV (`csv_row`) が共有し、どちらも位置で読む。列は**末尾にだけ**足す (CSV は末尾の列を読まない)
     const PUNCH_MEASUREMENT_COLUMNS: &str = r#"
 m.id AS measurement_id, m.alcohol_level, m.result,
 CASE WHEN m.id IS NOT NULL THEN ts.status IS NOT NULL END AS tenko_recorded,
-ts.status AS tenko_status, ts.tenko_method, ts.manager_judgment_method, p.punched_at_received
+ts.status AS tenko_status, ts.tenko_method, ts.manager_judgment_method, p.punched_at_received,
+m.status AS measurement_status, m.interrupt_reason AS measurement_interrupt_reason
 "#;
 
     /// 絞り込み ($2 = 社員、$3 = 以降、$4 = 以前。どれも NULL なら絞らない)
@@ -629,6 +635,8 @@ fn punch(r: &Row) -> Punch {
         tenko_method: r.get(16),
         manager_judgment_method: r.get(17),
         punched_at_source: TimeSource::of(r.get(18)),
+        measurement_status: r.get(19),
+        measurement_interrupt_reason: r.get(20),
     }
 }
 
