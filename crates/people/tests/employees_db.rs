@@ -417,6 +417,112 @@ async fn face_license_and_lookup() {
     support::assert_logs_clean(&app, &[NFC_A.into(), NFC_B.into()]);
 }
 
+/// 顔を承認待ちにして、その版 (`face_embedding_at`) を返す
+async fn pending_face(app: &support::App, t: Uuid, id: Uuid) -> String {
+    let emb: Vec<f64> = (0..1024).map(|i| i as f64 / 1024.0).collect();
+    let face = call(
+        app,
+        "PUT",
+        &format!("/api/employees/{id}/face"),
+        Some(t),
+        Some(json!({ "face_embedding": emb, "face_model_version": "v2" })),
+    )
+    .await
+    .json();
+    assert_eq!(face["face_approval_status"], "pending");
+    face["face_embedding_at"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn face_approve_by_employee() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let target = employee_with(t, "顔 承認待ち", Some("FA01"), None).await;
+    let driver = employee_with(t, "乗務 員", Some("FA02"), None).await;
+    let manager = employee_with(t, "運行 管理", Some("FA03"), None).await;
+    exec(
+        "UPDATE alc_api.employees SET role = ARRAY['manager']::TEXT[] WHERE id = $1",
+        &[&manager],
+    )
+    .await;
+    let version = pending_face(&app, t, target).await;
+    let approve = |approver: Uuid, method: &str, at: &str| {
+        let body =
+            json!({ "approver_employee_id": approver, "method": method, "face_embedding_at": at });
+        let uri = format!("/api/employees/{target}/face/approve-by-employee");
+        let app = &app;
+        async move { call(app, "POST", &uri, Some(t), Some(body)).await }
+    };
+    let code = |g: &support::Got| (g.status, g.json()["error"].clone());
+
+    // 自分の登録は自分で承認できない
+    assert_eq!(
+        code(&approve(target, "face", &version).await),
+        (403, json!("self_approval"))
+    );
+    // 運行管理者でない・居ない社員は承認できない
+    assert_eq!(
+        code(&approve(driver, "face", &version).await),
+        (403, json!("approver_not_manager"))
+    );
+    assert_eq!(
+        code(&approve(Uuid::new_v4(), "vein", &version).await),
+        (403, json!("approver_not_manager"))
+    );
+    // 運行管理者でも、確かめた方法 (顔 / 指静脈) が承認済みでなければ承認できない
+    assert_eq!(
+        code(&approve(manager, "face", &version).await),
+        (403, json!("approver_not_enrolled"))
+    );
+    assert_eq!(
+        code(&approve(manager, "vein", &version).await),
+        (403, json!("approver_not_enrolled"))
+    );
+    // 指静脈の承認済みの世代が在れば、指静脈で承認できる (承認待ちの世代では足りない)
+    exec(
+        "INSERT INTO alc_api.vein_record_generations (tenant_id, employee_id, generation, record, record_hash, entry_count, status, origin) \
+         VALUES ($1, $2, 1, 'x', 'h', 1, 'pending', 'register')",
+        &[&t, &manager],
+    )
+    .await;
+    assert_eq!(
+        code(&approve(manager, "vein", &version).await),
+        (403, json!("approver_not_enrolled"))
+    );
+    exec(
+        "UPDATE alc_api.vein_record_generations SET status = 'approved' WHERE employee_id = $1",
+        &[&manager],
+    )
+    .await;
+    // 一覧で見た版と違えば 409 (撮り直された)
+    assert_eq!(
+        code(&approve(manager, "vein", "2000-01-01T00:00:00Z").await),
+        (409, json!("approve_conflict"))
+    );
+    let ok = approve(manager, "vein", &version).await;
+    assert_eq!(ok.status, 200);
+    let ok = ok.json();
+    assert_eq!(ok["face_approval_status"], "approved");
+    assert_eq!(ok["face_approved_by"], manager.to_string());
+    assert!(ok["face_approved_at"].is_string());
+    // 承認済みのものはもう承認できない
+    assert_eq!(
+        code(&approve(manager, "vein", &version).await),
+        (409, json!("approve_conflict"))
+    );
+    // 顔が承認済みの運行管理者は顔で承認できる (承認した人の顔は承認済み)
+    let version = pending_face(&app, t, target).await;
+    exec(
+        "UPDATE alc_api.employees SET face_approval_status = 'approved' WHERE id = $1",
+        &[&manager],
+    )
+    .await;
+    let ok = approve(manager, "face", &version).await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.json()["face_approval_status"], "approved");
+    support::assert_logs_clean(&app, &[target.to_string(), manager.to_string()]);
+}
+
 async fn bulk(app: &support::App, t: Uuid, items: Value) -> support::Got {
     call(
         app,
@@ -839,6 +945,16 @@ async fn db_failures_are_500_with_fixed_logs() {
             format!("/api/employees/{id}/face/reject"),
             None,
             "employee face reject",
+        ),
+        (
+            "POST",
+            format!("/api/employees/{id}/face/approve-by-employee"),
+            Some(json!({
+                "approver_employee_id": Uuid::new_v4(),
+                "method": "face",
+                "face_embedding_at": "2026-12-14T00:00:00Z",
+            })),
+            "employee face approve-by-employee",
         ),
         (
             "POST",
