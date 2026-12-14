@@ -7,6 +7,8 @@
 //! - `PUT /employees/{id}/nfc`・`PUT/DELETE /employees/{id}/license` — 免許証 (PUT は null を「変更なし」、DELETE で消す)
 //! - `GET /employees/face-data` — 承認済みの顔の embedding (顔照合用)
 //! - `PUT /employees/{id}/face/approve`・`/reject` — 承認待ちのものだけ
+//! - `POST /employees/{id}/face/approve-by-employee` — 運行管理者が端末で自分の顔か指静脈で確かめてから承認する
+//!   (端末の鍵で呼ばれる。承認者の役割・承認者の顔か指静脈が承認済みか・自己承認でないか・版をここで確かめる)
 //! - `POST /employees/lookup` — 免許証番号から在籍の社員 (読み取り専用。番号を URL に載せない)
 //! - `GET /employees/by-code/{code}` — 社員番号から在籍の社員
 //! - `PUT /employees/bulk-by-code` — 乗務員マスタの一括取り込み (1〜500 件。衝突は 1 件ずつ skip して 200)
@@ -106,6 +108,32 @@ pub struct UpdateFace {
     pub face_photo_url: Option<String>,
     pub face_embedding: Option<Vec<f64>>,
     pub face_model_version: Option<String>,
+}
+
+/// 運行管理者が端末で確かめた方法 (承認者の何が承認済みであるべきかが決まる)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApproverMethod {
+    Face,
+    Vein,
+}
+
+/// `POST /employees/{id}/face/approve-by-employee` の body。`face_embedding_at` は一覧で見た版
+/// (撮り直されていたら 409)
+#[derive(Debug, Deserialize)]
+pub struct ApproveFaceByEmployee {
+    pub approver_employee_id: Uuid,
+    pub method: ApproverMethod,
+    pub face_embedding_at: DateTime<Utc>,
+}
+
+/// 運行管理者 (社員) による顔の承認の結果
+#[derive(Debug)]
+pub enum FaceApproveOutcome {
+    Approved(Box<Employee>),
+    ApproverNotManager,
+    ApproverNotEnrolled,
+    Conflict,
 }
 
 /// rust の `FaceDataEntry`
@@ -335,6 +363,24 @@ pub mod sql {
         "UPDATE alc_api.employees SET \
              face_approval_status = 'approved', face_approved_at = NOW(), updated_at = NOW() \
          WHERE tenant_id = $1 AND id = $2 AND face_approval_status = 'pending' AND deleted_at IS NULL \
+         RETURNING ",
+        COLUMNS
+    );
+
+    /// 承認者の検査。$1 tenant_id / $2 approver → (運行管理者か, 顔が承認済みか, 指静脈の承認済みの世代が在るか)。
+    /// 居なければ 0 行 (指静脈の口の `APPROVER_CHECK` と同じ役割の判定)
+    pub const FACE_APPROVER_CHECK: &str = "SELECT COALESCE(e.role && ARRAY['manager', 'admin']::TEXT[], FALSE), \
+             e.face_approval_status = 'approved', \
+             EXISTS (SELECT 1 FROM alc_api.vein_record_generations g \
+                 WHERE g.tenant_id = e.tenant_id AND g.employee_id = e.id AND g.status = 'approved') \
+         FROM alc_api.employees e WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL";
+
+    /// 承認者を残して承認する。$3 承認者 / $4 一覧で見た版 (`face_embedding_at`)。承認待ちで版が同じときだけ
+    pub const APPROVE_FACE_BY_EMPLOYEE: &str = const_format::concatcp!(
+        "UPDATE alc_api.employees SET \
+             face_approval_status = 'approved', face_approved_by = $3, face_approved_at = NOW(), updated_at = NOW() \
+         WHERE tenant_id = $1 AND id = $2 AND face_approval_status = 'pending' AND deleted_at IS NULL \
+           AND face_embedding_at = $4 \
          RETURNING ",
         COLUMNS
     );
@@ -629,6 +675,60 @@ pub async fn update_face(
     .await
 }
 
+/// 承認者を検査してから承認する (1 つの transaction)。自己承認の検査は口でする
+pub async fn approve_face_by_employee(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    id: Uuid,
+    b: ApproveFaceByEmployee,
+) -> Result<FaceApproveOutcome, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let check = tx
+                .query_typed_opt(
+                    sql::FACE_APPROVER_CHECK,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&b.approver_employee_id, Type::UUID),
+                    ],
+                )
+                .await?;
+            let (is_manager, face_ok, vein_ok): (bool, bool, bool) = match check {
+                Some(r) => (r.get(0), r.get(1), r.get(2)),
+                None => (false, false, false),
+            };
+            if !is_manager {
+                return Ok(FaceApproveOutcome::ApproverNotManager);
+            }
+            let enrolled = match b.method {
+                ApproverMethod::Face => face_ok,
+                ApproverMethod::Vein => vein_ok,
+            };
+            if !enrolled {
+                return Ok(FaceApproveOutcome::ApproverNotEnrolled);
+            }
+            let row = tx
+                .query_typed_opt(
+                    sql::APPROVE_FACE_BY_EMPLOYEE,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&id, Type::UUID),
+                        (&b.approver_employee_id, Type::UUID),
+                        (&b.face_embedding_at, Type::TIMESTAMPTZ),
+                    ],
+                )
+                .await?;
+            Ok(match row {
+                Some(r) => FaceApproveOutcome::Approved(Box::new(employee(&r))),
+                None => FaceApproveOutcome::Conflict,
+            })
+        })
+    })
+    .await
+}
+
+impl TxOutput for FaceApproveOutcome {}
+
 pub async fn face_data(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<FaceDataEntry>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
@@ -916,6 +1016,10 @@ pub fn router() -> Router<AppState> {
         .route("/employees/face-data", get(face_data_handler))
         .route("/employees/{id}/face/approve", put(approve_face_handler))
         .route("/employees/{id}/face/reject", put(reject_face_handler))
+        .route(
+            "/employees/{id}/face/approve-by-employee",
+            post(approve_face_by_employee_handler),
+        )
         // POST だけを登録する (呼び出し元の allowlist は method を見ないので、他 method は axum の 405 で閉じる)
         .route("/employees/lookup", post(lookup_handler))
         .route("/employees/by-code/{code}", get(by_code_handler))
@@ -1061,6 +1165,59 @@ async fn approve_face_handler(
     let mut pg = state.pg.lock().await;
     let r = one(&mut pg, tenant_id, sql::APPROVE_FACE, id).await;
     found(&state, "employee face approve", r)
+}
+
+type Coded = (StatusCode, Json<serde_json::Value>);
+
+/// 画面が文言を選ぶための code 付きの応答 (指静脈の承認の口と同じ形・同じ code)
+fn coded(status: StatusCode, code: &str, message: &str) -> Coded {
+    (
+        status,
+        Json(serde_json::json!({ "error": code, "message": message })),
+    )
+}
+
+/// 運行管理者 (社員) による顔の承認。端末の鍵で呼ばれ、承認者は端末の照合 (顔 1:1 か指静脈 1:N) で決まった社員
+async fn approve_face_by_employee_handler(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Path(id): Path<Uuid>,
+    Json(b): Json<ApproveFaceByEmployee>,
+) -> Result<Json<Employee>, Coded> {
+    if b.approver_employee_id == id {
+        return Err(coded(
+            StatusCode::FORBIDDEN,
+            "self_approval",
+            "自分の登録は自分で承認できません",
+        ));
+    }
+    let mut pg = state.pg.lock().await;
+    let outcome = approve_face_by_employee(&mut pg, tenant_id, id, b)
+        .await
+        .map_err(|e| {
+            (
+                state.db_fail("employee face approve-by-employee", &e),
+                Json(serde_json::Value::Null),
+            )
+        })?;
+    match outcome {
+        FaceApproveOutcome::Approved(e) => Ok(Json(*e)),
+        FaceApproveOutcome::ApproverNotManager => Err(coded(
+            StatusCode::FORBIDDEN,
+            "approver_not_manager",
+            "承認できるのは運行管理者だけです",
+        )),
+        FaceApproveOutcome::ApproverNotEnrolled => Err(coded(
+            StatusCode::FORBIDDEN,
+            "approver_not_enrolled",
+            "承認者の顔か指静脈が承認されていません",
+        )),
+        FaceApproveOutcome::Conflict => Err(coded(
+            StatusCode::CONFLICT,
+            "approve_conflict",
+            "承認待ちの顔が変わっています。一覧を読み直してください",
+        )),
+    }
 }
 
 async fn reject_face_handler(
