@@ -490,7 +490,7 @@ async fn face_approve_by_employee() {
         (403, json!("approver_not_enrolled"))
     );
     exec(
-        "UPDATE alc_api.vein_record_generations SET status = 'approved' WHERE employee_id = $1",
+        "UPDATE alc_api.vein_record_generations SET status = 'approved', approved_at = NOW(), approval_kind = 'admin' WHERE employee_id = $1",
         &[&manager],
     )
     .await;
