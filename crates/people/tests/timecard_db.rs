@@ -1044,6 +1044,12 @@ async fn punches_carry_tenko_status_and_method() {
         fields(unlinked),
         (json!(null), json!(null), json!(null), json!(null))
     );
+    // 点呼の業務前/業務後: 点呼に結ばれた打刻は点呼の tenko_type、点呼の無い打刻は null
+    for i in [0, 1, 2, 4] {
+        assert_eq!(by(rows[i])["tenko_type"], json!("pre_operation"));
+    }
+    assert!(by(rows[3])["tenko_type"].is_null());
+    assert!(by(unlinked)["tenko_type"].is_null());
 
     let csv = call(&app, "GET", "/api/timecard/punches/csv", Some(t), None).await;
     let text = String::from_utf8(csv.body[3..].to_vec()).unwrap();
