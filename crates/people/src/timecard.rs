@@ -182,6 +182,8 @@ pub struct Punch {
     pub tenko_status: Option<String>,
     /// `通常点呼` / `IT点呼` / `遠隔点呼` / `自動点呼`
     pub tenko_method: Option<String>,
+    /// 点呼の業務前/業務後 (`pre_operation` / `post_operation`。点呼のセッションが無ければ None)
+    pub tenko_type: Option<String>,
     /// IT点呼を運行管理者が通話 (`it`) と対面 (`in_person`) のどちらで確定したか
     pub manager_judgment_method: Option<String>,
     /// 結ばれた測定の状態 (`started` / `completed` / `interrupted`。測定が無ければ None。Refs ippoan/alc-app#857)
@@ -544,7 +546,7 @@ LEFT JOIN alc_api.measurements m
        ON m.tenant_id = p.tenant_id
       AND m.id = COALESCE(p.measurement_id, guess.id)
 LEFT JOIN LATERAL (
-    SELECT ts.status, ts.tenko_method, ts.manager_judgment_method
+    SELECT ts.status, ts.tenko_method, ts.manager_judgment_method, ts.tenko_type
     FROM alc_api.tenko_sessions ts
     WHERE ts.tenant_id = m.tenant_id
       AND ts.is_dev = m.is_dev
@@ -559,7 +561,7 @@ LEFT JOIN LATERAL (
 m.id AS measurement_id, m.alcohol_level, m.result,
 CASE WHEN m.id IS NOT NULL THEN ts.status IS NOT NULL END AS tenko_recorded,
 ts.status AS tenko_status, ts.tenko_method, ts.manager_judgment_method, p.punched_at_received,
-m.status AS measurement_status, m.interrupt_reason AS measurement_interrupt_reason
+m.status AS measurement_status, m.interrupt_reason AS measurement_interrupt_reason, ts.tenko_type
 "#;
 
     /// 絞り込み ($2 = 社員、$3 = 以降、$4 = 以前。どれも NULL なら絞らない)
@@ -637,6 +639,7 @@ fn punch(r: &Row) -> Punch {
         punched_at_source: TimeSource::of(r.get(18)),
         measurement_status: r.get(19),
         measurement_interrupt_reason: r.get(20),
+        tenko_type: r.get(21),
     }
 }
 
