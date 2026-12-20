@@ -753,6 +753,79 @@ async fn bulk_department_only_when_sent() {
     assert_eq!(row["department"], json!("本社"));
 }
 
+/// 部門コードも部門名と同じ扱い (送られたときだけ書く・null は消す)。`retire_dates` の側は、
+/// 部門コードだけが変わった社員を数え、何も変わらない社員は数えない・`updated_at` も動かさない
+#[tokio::test]
+async fn bulk_department_code_only_when_sent() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let mut ids = Vec::new();
+    for n in 1..=7 {
+        let (code, name) = (format!("C00{n}"), format!("符号 {n}郎"));
+        ids.push(employee_with(t, &name, Some(&code), None).await);
+    }
+    exec(
+        "UPDATE alc_api.employees SET department = '旧', department_code = '001', \
+         updated_at = '2020-01-01T00:00:00Z' WHERE id = ANY($1)",
+        &[&ids],
+    )
+    .await;
+
+    let got = bulk_with(
+        &app,
+        t,
+        json!({
+            "items": [
+                { "code": "C001", "name": "符号 1郎", "department_code": "010" },
+                { "code": "C002", "name": "符号 2郎", "department": "本社" },
+                { "code": "C003", "name": "符号 3郎", "department_code": null },
+                { "code": "C008", "name": "符号 8郎", "department_code": "020" },
+            ],
+            "retire_dates": [
+                { "code": "C004", "name": "符号4郎", "retire_date": null, "department_code": "010" },
+                { "code": "C005", "name": "符号5郎", "retire_date": null },
+                { "code": "C006", "name": "符号6郎", "retire_date": null, "department_code": null },
+                { "code": "C007", "name": "符号7郎", "retire_date": null, "department": "旧", "department_code": "001" },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    assert_eq!(got.json()["created"], json!(1));
+    // C004 (変わった) と C006 (消えた) だけ
+    assert_eq!(got.json()["retire_dates_updated"], json!(2));
+
+    let rows = admin()
+        .await
+        .query(
+            "SELECT code, department, department_code, updated_at = '2020-01-01T00:00:00Z' \
+             FROM alc_api.employees WHERE tenant_id = $1 ORDER BY code",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<String>, Option<String>)> = rows
+        .iter()
+        .inspect(|r| {
+            let untouched = ["C005", "C007"].contains(&r.get::<_, &str>(0));
+            assert!(!untouched || r.get::<_, bool>(3), "{}", r.get::<_, &str>(0));
+        })
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    let want = [
+        ("C001", Some("旧"), Some("010")),
+        ("C002", Some("本社"), Some("001")),
+        ("C003", Some("旧"), None),
+        ("C004", Some("旧"), Some("010")),
+        ("C005", Some("旧"), Some("001")),
+        ("C006", Some("旧"), None),
+        ("C007", Some("旧"), Some("001")),
+        ("C008", None, Some("020")),
+    ]
+    .map(|(c, d, k)| (c.to_owned(), d.map(str::to_owned), k.map(str::to_owned)));
+    assert_eq!(rows, want);
+}
+
 /// 退職日は送られたときだけ書く (送られなければ今の値を保つ、null は消す)。更新・社員番号の付与・新規のどの経路でも書き、
 /// 一覧が返す
 #[tokio::test]
