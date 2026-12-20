@@ -684,6 +684,75 @@ async fn retire_date(id: Uuid) -> Option<String> {
         .get(0)
 }
 
+/// 1 人の部門名
+async fn department(id: Uuid) -> Option<String> {
+    admin()
+        .await
+        .query_one(
+            "SELECT department FROM alc_api.employees WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// 部門名は送られたときだけ書く (null は消す)。退職日とは別々に判定する。`retire_dates` の側も同じで、
+/// 部門名だけが変わった社員も数える
+#[tokio::test]
+async fn bulk_department_only_when_sent() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let set = employee_with(t, "所属 一郎", Some("D001"), None).await;
+    let kept = employee_with(t, "据置 二郎", Some("D002"), None).await;
+    let cleared = employee_with(t, "解除 三郎", Some("D003"), None).await;
+    let outside = employee_with(t, "外部 四郎", Some("D004"), None).await;
+    let outside_kept = employee_with(t, "外部 五郎", Some("D005"), None).await;
+    exec(
+        "UPDATE alc_api.employees SET department = '旧', retire_date = '2020-01-31' WHERE id = ANY($1)",
+        &[&vec![set, kept, cleared, outside, outside_kept]],
+    )
+    .await;
+
+    let got = bulk_with(
+        &app,
+        t,
+        json!({
+            "items": [
+                { "code": "D001", "name": "所属 一郎", "department": "本社" },
+                { "code": "D002", "name": "据置 二郎", "retire_date": null },
+                { "code": "D003", "name": "解除 三郎", "department": null },
+            ],
+            "retire_dates": [
+                { "code": "D004", "name": "外部四郎", "retire_date": "2020-01-31", "department": "帯広" },
+                { "code": "D005", "name": "外部五郎", "retire_date": "2020-01-31" },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    assert_eq!(got.json()["retire_dates_updated"], json!(1));
+    assert_eq!(department(set).await.as_deref(), Some("本社"));
+    assert_eq!(retire_date(set).await.as_deref(), Some("2020-01-31"));
+    assert_eq!(department(kept).await.as_deref(), Some("旧"));
+    assert_eq!(retire_date(kept).await, None);
+    assert_eq!(department(cleared).await, None);
+    assert_eq!(department(outside).await.as_deref(), Some("帯広"));
+    assert_eq!(department(outside_kept).await.as_deref(), Some("旧"));
+
+    // 一覧は部門名を返す
+    let list: Value = call(&app, "GET", "/api/employees", Some(t), None)
+        .await
+        .json();
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["code"] == "D001")
+        .unwrap();
+    assert_eq!(row["department"], json!("本社"));
+}
+
 /// 退職日は送られたときだけ書く (送られなければ今の値を保つ、null は消す)。更新・社員番号の付与・新規のどの経路でも書き、
 /// 一覧が返す
 #[tokio::test]
