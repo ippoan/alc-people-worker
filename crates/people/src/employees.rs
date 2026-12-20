@@ -74,7 +74,7 @@ pub struct Employee {
 
 impl TxOutput for Employee {}
 
-/// 一括取り込みの `retire_date`・`department` を「送られていない」と「null」で分ける。
+/// 一括取り込みの `retire_date`・`department`・`department_code` を「送られていない」と「null」で分ける。
 /// 送られていなければ `None` (今の値を保つ)、null なら `Some(None)` (消す)、値なら `Some(Some(v))`
 fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -180,6 +180,9 @@ pub struct UpsertItem {
     /// 所属の部門名。`retire_date` と同じく**送られたときだけ**書く
     #[serde(default, deserialize_with = "present")]
     pub department: Option<Option<String>>,
+    /// 一番星の 部門C (営業所の略称 = `office_short_names` の鍵)。**送られたときだけ**書く
+    #[serde(default, deserialize_with = "present")]
+    pub department_code: Option<Option<String>>,
 }
 
 /// rust の `EmployeeBulkUpsert`
@@ -205,6 +208,9 @@ pub struct RetireDateItem {
     /// 所属の部門名。**送られたときだけ**書く
     #[serde(default, deserialize_with = "present")]
     pub department: Option<Option<String>>,
+    /// 一番星の 部門C (営業所の略称 = `office_short_names` の鍵)。**送られたときだけ**書く
+    #[serde(default, deserialize_with = "present")]
+    pub department_code: Option<Option<String>>,
 }
 
 /// 1 回で送れる退職日の件数の上限
@@ -453,18 +459,21 @@ pub mod sql {
          SET employee_id = $3, pending_employee_code = NULL \
          WHERE tenant_id = $1 AND pending_employee_code = $2 AND employee_id IS NULL";
 
-    /// `retire_dates` の 1 件: 社員番号と氏名 (空白を除いて前方一致) が合う社員の退職日と、送られていれば ($5) 部門名を、
+    /// `retire_dates` の 1 件: 社員番号と氏名 (空白を除いて前方一致) が合う社員の退職日と、送られていれば部門名 ($5)・部門コード ($7) を、
     /// 変わるときだけ書く
     pub const RETIRE_DATE_BY_CODE: &str = "UPDATE alc_api.employees SET retire_date = $4, \
-         department = CASE WHEN $5 THEN $6 ELSE department END, updated_at = NOW() \
+         department = CASE WHEN $5 THEN $6 ELSE department END, \
+         department_code = CASE WHEN $7 THEN $8 ELSE department_code END, updated_at = NOW() \
          WHERE tenant_id = $1 AND code = $2 \
          AND starts_with(regexp_replace(name, '[[:space:]　]', '', 'g'), regexp_replace($3, '[[:space:]　]', '', 'g')) \
-         AND (retire_date IS DISTINCT FROM $4 OR ($5 AND department IS DISTINCT FROM $6))";
+         AND (retire_date IS DISTINCT FROM $4 OR ($5 AND department IS DISTINCT FROM $6) \
+         OR ($7 AND department_code IS DISTINCT FROM $8))";
 
-    /// 一括取り込みで送られた ($3 / $5) 退職日・部門名を書く (送られなかった列は触らない)
+    /// 一括取り込みで送られた ($3 / $5 / $7) 退職日・部門名・部門コードを書く (送られなかった列は触らない)
     pub const BULK_SET_OPTIONAL: &str = "UPDATE alc_api.employees SET \
          retire_date = CASE WHEN $3 THEN $4 ELSE retire_date END, \
-         department = CASE WHEN $5 THEN $6 ELSE department END \
+         department = CASE WHEN $5 THEN $6 ELSE department END, \
+         department_code = CASE WHEN $7 THEN $8 ELSE department_code END \
          WHERE tenant_id = $1 AND id = $2";
 }
 
@@ -493,14 +502,14 @@ pub fn employee(r: &Row) -> Employee {
     }
 }
 
-/// 一括の 1 件で退職日・部門名が送られていれば書く (更新・社員番号の付与・新規のどの経路でも)
+/// 一括の 1 件で退職日・部門名・部門コードが送られていれば書く (更新・社員番号の付与・新規のどの経路でも)
 async fn bulk_set_optional(
     tx: &TenantTx<'_>,
     tenant_id: Uuid,
     item: &UpsertItem,
     id: Uuid,
 ) -> Result<(), Error> {
-    if item.retire_date.is_some() || item.department.is_some() {
+    if item.retire_date.is_some() || item.department.is_some() || item.department_code.is_some() {
         tx.execute_typed(
             sql::BULK_SET_OPTIONAL,
             &[
@@ -510,6 +519,8 @@ async fn bulk_set_optional(
                 (&item.retire_date.flatten(), Type::DATE),
                 (&item.department.is_some(), Type::BOOL),
                 (&item.department.clone().flatten(), Type::TEXT),
+                (&item.department_code.is_some(), Type::BOOL),
+                (&item.department_code.clone().flatten(), Type::TEXT),
             ],
         )
         .await?;
@@ -1008,6 +1019,8 @@ pub async fn bulk_upsert(
                             (&r.retire_date, Type::DATE),
                             (&r.department.is_some(), Type::BOOL),
                             (&r.department.clone().flatten(), Type::TEXT),
+                            (&r.department_code.is_some(), Type::BOOL),
+                            (&r.department_code.clone().flatten(), Type::TEXT),
                         ],
                     )
                     .await?;
@@ -1326,6 +1339,7 @@ mod tests {
             license_expiry_date: None,
             retire_date: None,
             department: None,
+            department_code: None,
         }
     }
 
