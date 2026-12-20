@@ -67,17 +67,21 @@ pub struct Employee {
     pub deleted_at: Option<DateTime<Utc>>,
     /// 退職日 (NULL は在籍)。大石は乗務員マスタの同期が一番星の 社員ﾏｽﾀ.退職年月日 から埋める
     pub retire_date: Option<NaiveDate>,
+    /// 所属の部門名 (NULL は分からない)。大石は乗務員マスタの同期が一番星の 社員ﾏｽﾀ.部門C から埋める。
+    /// 一覧の絞り込みと表示にだけ使う (点呼の営業所 = `tenko_offices` とは別)
+    pub department: Option<String>,
 }
 
 impl TxOutput for Employee {}
 
-/// 一括取り込みの `retire_date` を「送られていない」と「null (退職日なし)」で分ける。
-/// 送られていなければ `None` (今の値を保つ)、null なら `Some(None)` (消す)、日付なら `Some(Some(d))`
-fn present<'de, D>(d: D) -> Result<Option<Option<NaiveDate>>, D::Error>
+/// 一括取り込みの `retire_date`・`department` を「送られていない」と「null」で分ける。
+/// 送られていなければ `None` (今の値を保つ)、null なら `Some(None)` (消す)、値なら `Some(Some(v))`
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Option::<NaiveDate>::deserialize(d).map(Some)
+    Option::<T>::deserialize(d).map(Some)
 }
 
 fn default_driver() -> Vec<String> {
@@ -173,19 +177,22 @@ pub struct UpsertItem {
     /// 一番星に居ない社員の退職日を、知らないまま空で上書きしないため
     #[serde(default, deserialize_with = "present")]
     pub retire_date: Option<Option<NaiveDate>>,
+    /// 所属の部門名。`retire_date` と同じく**送られたときだけ**書く
+    #[serde(default, deserialize_with = "present")]
+    pub department: Option<Option<String>>,
 }
 
 /// rust の `EmployeeBulkUpsert`
 #[derive(Debug, Deserialize)]
 pub struct BulkUpsert {
     pub items: Vec<UpsertItem>,
-    /// 退職日だけを書く社員 (乗務員マスタ = theearth に居ない社員の分。一番星の 社員ﾏｽﾀ から)。
+    /// 退職日と部門名だけを書く社員 (乗務員マスタ = theearth に居ない社員の分。一番星の 社員ﾏｽﾀ から)。
     /// **既に居る社員だけ**を、社員番号と氏名で当てて書く (新しく作らない・ほかの列は触らない)
     #[serde(default)]
     pub retire_dates: Vec<RetireDateItem>,
 }
 
-/// 退職日だけを書く 1 件
+/// 退職日 (と、送られれば部門名) だけを書く 1 件
 #[derive(Debug, Clone, Deserialize)]
 pub struct RetireDateItem {
     pub code: String,
@@ -195,6 +202,9 @@ pub struct RetireDateItem {
     pub name: String,
     /// null は在籍
     pub retire_date: Option<NaiveDate>,
+    /// 所属の部門名。**送られたときだけ**書く
+    #[serde(default, deserialize_with = "present")]
+    pub department: Option<Option<String>>,
 }
 
 /// 1 回で送れる退職日の件数の上限
@@ -224,7 +234,7 @@ pub struct UpsertSummary {
     pub created: usize,
     pub updated: usize,
     pub skipped: Vec<Skipped>,
-    /// `retire_dates` で退職日が変わった社員の数
+    /// `retire_dates` で退職日か部門名が変わった社員の数
     pub retire_dates_updated: u64,
 }
 
@@ -257,7 +267,7 @@ pub mod sql {
     /// 応答の列 (`face_embedding` は出さないので読まない)
     pub const COLUMNS: &str = "id, tenant_id, code, nfc_id, name, face_photo_url, face_embedding_at, \
          face_model_version, face_approval_status, face_approved_by, face_approved_at, license_issue_date, \
-         license_expiry_date, role, created_at, updated_at, deleted_at, retire_date";
+         license_expiry_date, role, created_at, updated_at, deleted_at, retire_date, department";
 
     pub const INSERT: &str = const_format::concatcp!(
         "INSERT INTO alc_api.employees (tenant_id, code, nfc_id, name, role) \
@@ -443,15 +453,19 @@ pub mod sql {
          SET employee_id = $3, pending_employee_code = NULL \
          WHERE tenant_id = $1 AND pending_employee_code = $2 AND employee_id IS NULL";
 
-    /// 一括取り込みで退職日が送られた社員の退職日を書く (送られなかった社員は触らない)
-    /// `retire_dates` の 1 件: 社員番号と氏名 (空白を除いて前方一致) が合う社員の退職日を、変わるときだけ書く
-    pub const RETIRE_DATE_BY_CODE: &str = "UPDATE alc_api.employees SET retire_date = $4, updated_at = NOW() \
+    /// `retire_dates` の 1 件: 社員番号と氏名 (空白を除いて前方一致) が合う社員の退職日と、送られていれば ($5) 部門名を、
+    /// 変わるときだけ書く
+    pub const RETIRE_DATE_BY_CODE: &str = "UPDATE alc_api.employees SET retire_date = $4, \
+         department = CASE WHEN $5 THEN $6 ELSE department END, updated_at = NOW() \
          WHERE tenant_id = $1 AND code = $2 \
          AND starts_with(regexp_replace(name, '[[:space:]　]', '', 'g'), regexp_replace($3, '[[:space:]　]', '', 'g')) \
-         AND retire_date IS DISTINCT FROM $4";
+         AND (retire_date IS DISTINCT FROM $4 OR ($5 AND department IS DISTINCT FROM $6))";
 
-    pub const BULK_SET_RETIRE_DATE: &str =
-        "UPDATE alc_api.employees SET retire_date = $3 WHERE tenant_id = $1 AND id = $2";
+    /// 一括取り込みで送られた ($3 / $5) 退職日・部門名を書く (送られなかった列は触らない)
+    pub const BULK_SET_OPTIONAL: &str = "UPDATE alc_api.employees SET \
+         retire_date = CASE WHEN $3 THEN $4 ELSE retire_date END, \
+         department = CASE WHEN $5 THEN $6 ELSE department END \
+         WHERE tenant_id = $1 AND id = $2";
 }
 
 /// 応答の 1 行 ([`sql::COLUMNS`] の順)
@@ -475,23 +489,27 @@ pub fn employee(r: &Row) -> Employee {
         updated_at: r.get(15),
         deleted_at: r.get(16),
         retire_date: r.get(17),
+        department: r.get(18),
     }
 }
 
-/// 一括の 1 件で退職日が送られていれば書く (更新・社員番号の付与・新規のどの経路でも)
-async fn bulk_set_retire_date(
+/// 一括の 1 件で退職日・部門名が送られていれば書く (更新・社員番号の付与・新規のどの経路でも)
+async fn bulk_set_optional(
     tx: &TenantTx<'_>,
     tenant_id: Uuid,
     item: &UpsertItem,
     id: Uuid,
 ) -> Result<(), Error> {
-    if let Some(retire_date) = &item.retire_date {
+    if item.retire_date.is_some() || item.department.is_some() {
         tx.execute_typed(
-            sql::BULK_SET_RETIRE_DATE,
+            sql::BULK_SET_OPTIONAL,
             &[
                 (&tenant_id, Type::UUID),
                 (&id, Type::UUID),
-                (retire_date, Type::DATE),
+                (&item.retire_date.is_some(), Type::BOOL),
+                (&item.retire_date.flatten(), Type::DATE),
+                (&item.department.is_some(), Type::BOOL),
+                (&item.department.clone().flatten(), Type::TEXT),
             ],
         )
         .await?;
@@ -875,7 +893,7 @@ async fn bulk_update_existing(
         .await?;
     }
     summary.updated += 1;
-    bulk_set_retire_date(tx, tenant_id, item, id).await?;
+    bulk_set_optional(tx, tenant_id, item, id).await?;
     // 社員が居る経路すべてで結ぶ (nfc_id の衝突の経路も)
     link_pending_cards(tx, tenant_id, &item.code, id).await?;
     if nfc_conflict {
@@ -929,7 +947,7 @@ async fn bulk_one(
                 )
                 .await?;
                 summary.updated += 1;
-                bulk_set_retire_date(tx, tenant_id, item, id).await?;
+                bulk_set_optional(tx, tenant_id, item, id).await?;
                 // ここで初めて社員番号がこの社員に付く (保留カードは社員番号で待っている)
                 link_pending_cards(tx, tenant_id, &item.code, id).await?;
                 return Ok(());
@@ -958,7 +976,7 @@ async fn bulk_one(
         Some(r) => {
             summary.created += 1;
             let id: Uuid = r.get(0);
-            bulk_set_retire_date(tx, tenant_id, item, id).await?;
+            bulk_set_optional(tx, tenant_id, item, id).await?;
             link_pending_cards(tx, tenant_id, &item.code, id).await?;
         }
         None => skip(summary, &item.code, "unique_violation"),
@@ -988,6 +1006,8 @@ pub async fn bulk_upsert(
                             (&r.code, Type::TEXT),
                             (&r.name, Type::TEXT),
                             (&r.retire_date, Type::DATE),
+                            (&r.department.is_some(), Type::BOOL),
+                            (&r.department.clone().flatten(), Type::TEXT),
                         ],
                     )
                     .await?;
@@ -1305,6 +1325,7 @@ mod tests {
             license_issue_date: None,
             license_expiry_date: None,
             retire_date: None,
+            department: None,
         }
     }
 
