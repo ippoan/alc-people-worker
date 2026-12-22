@@ -17,9 +17,12 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode};
 use futures_util::lock::Mutex;
+use people::phone_tenko::{values_router, PhoneTenko, Secret, SECRET_NAME, VALUES_PATH};
 use people::{router, AppState, LogSink};
 use tower_service::Service;
-use worker::{console_error, event, Context, Env, HttpRequest, Result, WorkerVersionMetadata};
+use worker::{
+    console_error, event, Context, Date, Env, HttpRequest, Result, WorkerVersionMetadata,
+};
 
 fn log_sink() -> LogSink {
     Arc::new(|message| console_error!("{message}"))
@@ -31,9 +34,42 @@ fn error_response(status: StatusCode, code: &str) -> Response<Body> {
     resp
 }
 
+/// どの版が応えたかを応答ヘッダーで分かるようにする。binding が取れなければ何も付けない
+fn with_version(mut resp: Response<Body>, env: &Env) -> Response<Body> {
+    if let Ok(meta) = env.get_binding::<WorkerVersionMetadata>("CF_VERSION_METADATA") {
+        if let Ok(v) = HeaderValue::from_str(&meta.id()) {
+            resp.headers_mut().insert("x-worker-version", v);
+        }
+        let tag = meta.tag();
+        if !tag.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&tag) {
+                resp.headers_mut().insert("x-worker-tag", v);
+            }
+        }
+    }
+    resp
+}
+
+/// 携帯で点呼の鍵の元 (worker の secret。無い・短ければ口が 503 にする) といまの時刻。要求ごとに作る
+fn phone_tenko(env: &Env) -> PhoneTenko {
+    PhoneTenko {
+        secret: Secret::new(env.secret(SECRET_NAME).ok().map(|s| s.to_string())),
+        now_ms: Date::now().as_millis() as i64,
+    }
+}
+
 #[event(fetch)]
 async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Body>> {
-    // 全リクエストで routing の前に繋ぐ (ippoan/alc-records-worker と同じ)
+    let phone = phone_tenko(&env);
+    // 携帯で点呼の値の口だけは DB につながない (点呼端末が数分おきに取りに来る)
+    if req.uri().path() == VALUES_PATH {
+        let resp = match values_router().with_state(phone).call(req).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        return Ok(with_version(resp, &env));
+    }
+    // ほかは全リクエストで routing の前に繋ぐ (ippoan/alc-records-worker と同じ)
     let pg = match db::connect(&env).await {
         Ok(c) => c,
         Err(db::ConnectError::NotConfigured) => {
@@ -54,22 +90,11 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
     let state = AppState {
         pg: Arc::new(Mutex::new(pg)),
         log: log_sink(),
+        phone,
     };
-    let mut resp = match router().with_state(state).call(req).await {
+    let resp = match router().with_state(state).call(req).await {
         Ok(r) => r,
         Err(e) => match e {},
     };
-    // どの版が応えたかを応答ヘッダーで分かるようにする。binding が取れなければ何も付けない
-    if let Ok(meta) = env.get_binding::<WorkerVersionMetadata>("CF_VERSION_METADATA") {
-        if let Ok(v) = HeaderValue::from_str(&meta.id()) {
-            resp.headers_mut().insert("x-worker-version", v);
-        }
-        let tag = meta.tag();
-        if !tag.is_empty() {
-            if let Ok(v) = HeaderValue::from_str(&tag) {
-                resp.headers_mut().insert("x-worker-tag", v);
-            }
-        }
-    }
-    Ok(resp)
+    Ok(with_version(resp, &env))
 }

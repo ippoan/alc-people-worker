@@ -10,6 +10,8 @@ publish = false
 # 出どころは直下の Cargo.toml の [workspace.dependencies] の 1 か所 (ここに git / path を書かない)
 alc-core-wasm = { workspace = true }
 alc-worker-db = { workspace = true }
+# 携帯で点呼の登録のコード・携帯の鍵の受け渡し
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 axum = { version = "0.8", default-features = false, features = ["json", "query"] }
 # 行の created_at など (rust-alc-api と同じ chrono の JSON の形)。免許証の日付は NaiveDate
 chrono = { version = "0.4", default-features = false, features = ["alloc", "serde"] }
@@ -18,6 +20,10 @@ const_format = "0.2"
 # 打刻の CSV (rust と同じ csv crate。pure Rust で wasm32 でもビルドできる)
 csv = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# 携帯で点呼の登録のコードの乱数と署名 (どれも tokio-postgres が既に引いている版。wasm の乱数の口も tokio-postgres の feature `js` が付ける)
+getrandom = "0.4"
+hmac = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 型付きの文の型 (`Type`) と列の型 (uuid・timestamptz・date)。接続は張らない

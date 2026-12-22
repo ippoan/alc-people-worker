@@ -17,6 +17,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use axum::Router;
 use futures_util::lock::Mutex;
+use people::phone_tenko::{PhoneTenko, Secret};
 use people::{router, AppState};
 use tokio::sync::OnceCell;
 use tokio_postgres::{Client, Config, NoTls};
@@ -40,6 +41,7 @@ pub const TABLES: &[&str] = &[
     "hub_measurements",
     "measurements",
     "tenko_sessions",
+    "employee_phones",
 ];
 
 fn migrations_dir() -> std::path::PathBuf {
@@ -238,13 +240,30 @@ impl App {
     }
 }
 
+/// テストの鍵の元 (秘密ではない)
+pub const PHONE_SECRET: &str = "phone-tenko-test-secret-32-bytes";
+/// テストのいまの時刻 (30,000,000 分目の途中)
+pub const NOW_MS: i64 = 30_000_000 * 60_000 + 12_345;
+
+pub fn phone_tenko(secret: Option<&str>) -> PhoneTenko {
+    PhoneTenko {
+        secret: Secret::new(secret.map(str::to_owned)),
+        now_ms: NOW_MS,
+    }
+}
+
 /// worker の src/lib.rs と同じ組み立て
 pub fn build(pg: PgClient) -> App {
+    build_with(pg, phone_tenko(Some(PHONE_SECRET)))
+}
+
+pub fn build_with(pg: PgClient, phone: PhoneTenko) -> App {
     let logs = Arc::new(StdMutex::new(Vec::new()));
     let sink = logs.clone();
     let state = AppState {
         pg: Arc::new(Mutex::new(pg)),
         log: Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_owned())),
+        phone,
     };
     App {
         router: router().with_state(state),
