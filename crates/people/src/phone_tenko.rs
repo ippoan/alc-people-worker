@@ -1,0 +1,291 @@
+//! 携帯で点呼の値・鍵・署名 (Refs ippoan/alc-app#1237)。DB に触れない部分だけを置く (登録と検算の口は [`crate::employee_phones`])。
+//!
+//! - 元 = `HMAC(共通の秘密 INTERNAL_SHARED_SECRET, "alc-phone-tenko-root-v1")`。共通の秘密そのものは、この 1 段より先で使わない ([`Secret::new`])
+//! - 点呼端末が電波で出す値 = `HMAC(元, "beacon" + 会社 + 何分目か)` の先頭 8 バイト ([`GET /phone-tenko/values`](values_router))
+//! - 携帯の鍵 = `HMAC(元, "phone-key" + 会社 + 登録の行)`。**どこにも保存しない** (要求ごとに導いて捨てる)
+//! - 携帯の答えの署名 = `HMAC(携帯の鍵, "alc-phone-tenko-v1" + 値 + 状態 + 乱数)` の先頭 12 バイト
+//! - 本人の削除の署名 = `HMAC(携帯の鍵, "alc-phone-unregister-v1" + 会社 + 登録の行)` の全 32 バイト
+//!
+//! UUID はどれも小文字・ハイフンつきの文字列、何分目かは 10 進の文字列。署名の比較は `hmac` の一定時間の比較だけを使う。
+//! 携帯のアプリ (ippoan/AlcoholChecker) と同じ作りで、片方だけ変えると黙って通らなくなる。
+
+use alc_core_wasm::{require_tenant_header, TenantId};
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use uuid::Uuid;
+
+/// 共通の秘密の長さの下限 (バイト)。短ければ無いのと同じ扱い
+pub const MIN_SECRET_LEN: usize = 32;
+const MINUTE_MS: i64 = 60_000;
+/// まとめて返す値の数 (いまの分から)
+const VALUES_COUNT: i64 = 5;
+/// 検算で受ける値の数 (いまの分と、その前の 2 つ)
+const ACCEPTED_COUNT: i64 = 3;
+const VALUE_LEN: usize = 8;
+const ROOT_PURPOSE: &str = "alc-phone-tenko-root-v1";
+const ANSWER_PURPOSE: &[u8] = b"alc-phone-tenko-v1";
+const UNREGISTER_PURPOSE: &str = "alc-phone-unregister-v1";
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn keyed(key: &[u8], message: &str) -> HmacSha256 {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC はどの長さの鍵も受ける");
+    mac.update(message.as_bytes());
+    mac
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 小文字の 16 進でちょうど N バイトのときだけ読む
+fn from_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let s = s.as_bytes();
+    if s.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0; N];
+    for (o, pair) in out.iter_mut().zip(s.chunks_exact(2)) {
+        *o = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(out)
+}
+
+/// 携帯で点呼だけの元 (32 バイト)。`Debug` は付けない (中身をログに出す口を作らない)
+#[derive(Clone)]
+pub struct Secret([u8; 32]);
+
+impl Secret {
+    /// 共通の秘密から元を導く。無い・短い → `None` (空の鍵で動かさない)
+    pub fn new(shared: Option<String>) -> Option<Self> {
+        let shared = shared.filter(|s| s.len() >= MIN_SECRET_LEN)?;
+        let root = keyed(shared.as_bytes(), ROOT_PURPOSE).finalize();
+        Some(Self(root.into_bytes().into()))
+    }
+
+    fn beacon(&self, tenant_id: Uuid, minute: i64) -> HmacSha256 {
+        keyed(&self.0, &format!("beacon{tenant_id}{minute}"))
+    }
+
+    pub fn phone_key(&self, tenant_id: Uuid, phone_id: Uuid) -> PhoneKey {
+        let message = format!("phone-key{tenant_id}{phone_id}");
+        PhoneKey(keyed(&self.0, &message).finalize().into_bytes().into())
+    }
+}
+
+/// 携帯 1 台の鍵
+pub struct PhoneKey(pub [u8; 32]);
+
+impl PhoneKey {
+    /// 答えの署名の計算の元。携帯 1 台に答えを何件も当てるので、鍵を入れた所までを使い回す
+    fn answers(&self) -> HmacSha256 {
+        let mut mac = keyed(&self.0, "");
+        mac.update(ANSWER_PURPOSE);
+        mac
+    }
+
+    /// 本人の削除の署名が合うか (全 32 バイト)
+    pub fn verify_unregister(&self, tenant_id: Uuid, phone_id: Uuid, mac: &[u8]) -> bool {
+        let message = format!("{UNREGISTER_PURPOSE}{tenant_id}{phone_id}");
+        keyed(&self.0, &message).verify_slice(mac).is_ok()
+    }
+}
+
+/// 要求 1 件ぶんの、鍵の元といまの時刻 (worker が fetch ごとに作る。crate は時計も env も持たない)
+#[derive(Clone)]
+pub struct PhoneTenko {
+    pub secret: Option<Secret>,
+    pub now_ms: i64,
+}
+
+impl PhoneTenko {
+    /// 鍵の元。無ければ 503
+    pub fn secret(&self) -> Result<&Secret, StatusCode> {
+        self.secret.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    fn minute(&self) -> i64 {
+        self.now_ms / MINUTE_MS
+    }
+}
+
+/// 携帯の答え 1 つ (画面が拡張から受けたもの。16 進は小文字)
+#[derive(Debug, Deserialize)]
+pub struct Answer {
+    pub value: String,
+    pub status: u8,
+    pub nonce: String,
+    pub mac: String,
+}
+
+/// 答えに携帯を当てる。返すのは (答えの番号, 携帯の番号)。通らなかった答えは黙って落とす
+/// (16 進の形が違う・値が古い・署名がどの携帯とも合わない)
+pub fn match_answers(
+    phone: &PhoneTenko,
+    secret: &Secret,
+    tenant_id: Uuid,
+    answers: &[Answer],
+    phone_ids: &[Uuid],
+) -> Vec<(usize, usize)> {
+    let accepted: Vec<HmacSha256> = (0..ACCEPTED_COUNT)
+        .map(|ago| secret.beacon(tenant_id, phone.minute() - ago))
+        .collect();
+    let keys: Vec<HmacSha256> = phone_ids
+        .iter()
+        .map(|id| secret.phone_key(tenant_id, *id).answers())
+        .collect();
+    let one = |a: &Answer| -> Option<usize> {
+        let value = from_hex::<VALUE_LEN>(&a.value)?;
+        let nonce = from_hex::<4>(&a.nonce)?;
+        let mac = from_hex::<12>(&a.mac)?;
+        accepted
+            .iter()
+            .find(|m| (*m).clone().verify_truncated_left(&value).is_ok())?;
+        keys.iter().position(|key| {
+            let mut m = key.clone();
+            m.update(&value);
+            m.update(&[a.status]);
+            m.update(&nonce);
+            m.verify_truncated_left(&mac).is_ok()
+        })
+    };
+    answers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| Some((i, one(a)?)))
+        .collect()
+}
+
+#[derive(Serialize)]
+struct Value {
+    value: String,
+    from_ms: i64,
+    until_ms: i64,
+}
+
+#[derive(Serialize)]
+struct Values {
+    now_ms: i64,
+    values: Vec<Value>,
+}
+
+async fn values(
+    State(phone): State<PhoneTenko>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+) -> Result<Response, StatusCode> {
+    let secret = phone.secret()?;
+    let values = (phone.minute()..phone.minute() + VALUES_COUNT)
+        .map(|minute| Value {
+            value: to_hex(&secret.beacon(tenant_id, minute).finalize().into_bytes()[..VALUE_LEN]),
+            from_ms: minute * MINUTE_MS,
+            until_ms: (minute + 1) * MINUTE_MS,
+        })
+        .collect();
+    let body = Json(Values {
+        now_ms: phone.now_ms,
+        values,
+    });
+    Ok(([(header::CACHE_CONTROL, "no-store")], body).into_response())
+}
+
+pub const VALUES_PATH: &str = "/api/phone-tenko/values";
+
+/// 鍵の元が要る口。worker は**この path の要求でだけ**共通の秘密を読む (ほかの口は、秘密が読めなくても動く。
+/// 携帯の一覧と管理者の削除も要らない)
+pub const SECRET_PATHS: &[&str] = &[
+    VALUES_PATH,
+    "/api/phone-tenko/verify",
+    "/api/employee-phones/register-codes",
+    "/api/employee-phones/claim",
+    "/api/employee-phones/unregister",
+];
+
+/// 値の口だけの router。**DB につながない**ので、worker は接続の前にここへ分ける ([`VALUES_PATH`])
+pub fn values_router() -> Router<PhoneTenko> {
+    Router::new()
+        .route(VALUES_PATH, get(values))
+        .route_layer(middleware::from_fn(require_tenant_header))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TENANT: Uuid = Uuid::from_u128(0x11111111_1111_1111_1111_111111111111);
+    const PHONE: Uuid = Uuid::from_u128(0x22222222_2222_2222_2222_222222222222);
+
+    fn key() -> PhoneKey {
+        PhoneKey(std::array::from_fn(|i| i as u8))
+    }
+
+    /// 携帯のアプリと突き合わせる例 (別の実装 = python の hmac で計算した値)
+    #[test]
+    fn signatures_match_the_phone_app() {
+        let mut m = key().answers();
+        m.update(&from_hex::<8>("0011223344556677").unwrap());
+        m.update(&[0x5a]);
+        m.update(&from_hex::<4>("01020304").unwrap());
+        assert_eq!(
+            to_hex(&m.finalize().into_bytes()[..12]),
+            "1a664f74fa377b48d065d762"
+        );
+        let mac =
+            from_hex::<32>("48e4e7d6a0e66de279902dc829b345768f85bf0360546a4329448dda6aba60da")
+                .unwrap();
+        assert!(key().verify_unregister(TENANT, PHONE, &mac));
+        // 長さの違う署名・入れ替えた id は通らない
+        assert!(!key().verify_unregister(TENANT, PHONE, &mac[..12]));
+        assert!(!key().verify_unregister(PHONE, TENANT, &mac));
+    }
+
+    /// 元は共通の秘密から 1 段導いたもので、共通の秘密そのものではない (期待値は python の hmac で計算)
+    #[test]
+    fn root_is_derived_from_the_shared_secret() {
+        let shared = "phone-tenko-test-secret-32-bytes";
+        let root = Secret::new(Some(shared.to_owned())).unwrap().0;
+        assert_eq!(
+            to_hex(&root),
+            "a174f8f5fa5b7f92a63071eeee3699adde0a72d21556c47f9356ea354760548a"
+        );
+        assert_ne!(root.as_slice(), shared.as_bytes());
+    }
+
+    #[test]
+    fn derived_values_are_pinned() {
+        let secret = Secret::new(Some("phone-tenko-test-secret-32-bytes".to_owned())).unwrap();
+        assert_eq!(
+            to_hex(&secret.phone_key(TENANT, PHONE).0),
+            "3a01bf19c31f174ba753826fb47fbd160e0bca4f9f2b47811f84fb0cff0ef62b"
+        );
+        let beacon = secret.beacon(TENANT, 30_000_000).finalize().into_bytes();
+        assert_eq!(to_hex(&beacon[..8]), "41de9ea801275db8");
+    }
+
+    #[test]
+    fn short_secret_is_no_secret() {
+        assert!(Secret::new(None).is_none());
+        assert!(Secret::new(Some(String::new())).is_none());
+        assert!(Secret::new(Some("x".repeat(MIN_SECRET_LEN - 1))).is_none());
+        assert!(Secret::new(Some("x".repeat(MIN_SECRET_LEN))).is_some());
+    }
+
+    #[test]
+    fn hex_is_lowercase_and_exact() {
+        assert_eq!(from_hex::<2>("0aff"), Some([0x0a, 0xff]));
+        for bad in ["0aFF", "0af", "0aff0", "0afg", "", "あ1"] {
+            assert_eq!(from_hex::<2>(bad), None, "{bad}");
+        }
+    }
+}

@@ -21,6 +21,8 @@
 #     (本番のファイルを読み書きする)
 #   - env 配下 (env.staging を含む) の services が本番の Worker (トップレベルの services の service) を指さない
 #     (いまは Service Binding を持たない。足したときに staging から本番の Worker へ届かないように)
+#   - env 配下 (env.staging を含む) の secrets_store_secrets が本番の secret (トップレベルの secret_name) を指さない
+#     (携帯で点呼の鍵の元。本番の携帯の鍵を作れる)
 # 違えば exit 1。CI で毎回走らせる。陰性対照は scripts/check-exposure-test.sh。
 #
 #   bash scripts/check-exposure.sh [wrangler.toml]
@@ -94,6 +96,13 @@ for name, e in envs.items():
     for b in e.get("services", []):
         if b.get("service") in prod_services:
             err(f"env.{name} の services が本番の Worker {b['service']} を指している (env 用の Worker を指すこと)")
+
+# 本番の Secrets Store の secret を env 配下 (staging を含む) から指さない (本番の携帯の鍵を作れてしまう)
+prod_secrets = {b.get("secret_name") for b in cfg.get("secrets_store_secrets", [])}
+for name, e in envs.items():
+    for b in e.get("secrets_store_secrets", []):
+        if b.get("secret_name") in prod_secrets:
+            err(f"env.{name} の secrets_store_secrets が本番の secret {b['secret_name']} を指している (本番だけに置く)")
 
 if errors:
     sys.exit(1)

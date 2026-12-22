@@ -39,6 +39,14 @@ enabled = true
 binding = "PEOPLE_HYPERDRIVE"
 id = "6bdf446634034f989d4e094d5510b162"
 
+# 携帯で点呼の鍵の元 (src/lib.rs・crates/people/src/phone_tenko.rs。Refs ippoan/alc-app#1237)。auth-worker・ippoan/alc-devices-worker と
+# 同じ Secrets Store の entry を共有する (新しい secret は作らない。値は repo に無い)。本番だけに置く (env.staging には置かない。
+# 同じ値から本番の携帯の鍵を作れるため。無い env の携帯の口は 503。scripts/check-exposure.sh が検査する)
+[[secrets_store_secrets]]
+binding = "INTERNAL_SHARED_SECRET"
+store_id = "bd7bc91a3e5f4111add4acf6cb4b8733"
+secret_name = "INTERNAL_SHARED_SECRET"
+
 
 # staging: DB は ippoan/alc-vein-worker の staging と同じもの (Workers VPC の binding PEOPLE_DB_VPC から
 # 既存の Tunnel 経由で PgBouncer へ繋ぐ。src/db.rs)。Hyperdrive は通さない。

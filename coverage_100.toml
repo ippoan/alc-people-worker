@@ -4,7 +4,7 @@
 #   PEOPLE_TEST_ADMIN_DATABASE_URL=... cargo llvm-cov --locked -p people --text > cov-people.txt
 #   bash scripts/check_coverage_100.sh --use-cache cov-people.txt
 #
-# 計測するのは `cargo test -p people` の全部 = 各 module の単体テストと tests/timecard_db.rs・employees_db.rs
+# 計測するのは `cargo test -p people` の全部 = 各 module の単体テストと tests/*_db.rs
 # (口から実 DB まで。接続先が無ければ失敗する)。worker 本体 (直下の src/、wasm 専用) は native で計測できないので対象外。
 
 # tenant と dev の印の layer・DB の失敗の語・router の組み立て
@@ -22,3 +22,11 @@ path = "crates/people/src/employees.rs"
 # 端末の測定・打刻の取り込みと一覧 (W6a。打刻はカードを社員に解決して凍結する)
 [[files]]
 path = "crates/people/src/hub.rs"
+
+# 携帯で点呼の登録と検算の口 (Refs ippoan/alc-app#1237)
+[[files]]
+path = "crates/people/src/employee_phones.rs"
+
+# 携帯で点呼の値・鍵・署名
+[[files]]
+path = "crates/people/src/phone_tenko.rs"

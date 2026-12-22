@@ -1,0 +1,415 @@
+//! 携帯で点呼の登録と検算 (Refs ippoan/alc-app#1237。値・鍵・署名の作りは [`crate::phone_tenko`])。
+//!
+//! | 口 | 呼び手 |
+//! |---|---|
+//! | `POST /employee-phones/register-codes` | 管理者だけ ([`require_admin`])。QR に載せる 1 回限りのコード (10 分) |
+//! | `GET /employee-phones?employee_id=` | 管理者だけ。読み終えた (登録済みの) 携帯だけ |
+//! | `DELETE /employee-phones/{id}` | 管理者だけ。行そのものを消す (204、無ければ 404) |
+//! | `POST /employee-phones/claim` | **会社なし** ([`public_router`])。コードだけで会社が決まり、携帯の鍵を返す |
+//! | `POST /employee-phones/unregister` | **会社なし**。携帯の鍵の署名を確かめた後だけ消す (行がもう無くても 204) |
+//! | `POST /phone-tenko/verify` | 点呼端末。通った答えだけに社員を返す。落ちた答えは件数も理由も返さない |
+//!
+//! - 検算は毎回 DB から読む。携帯の一覧も導いた鍵も要求をまたいで持たない (削除の直後から名前が返らない)
+//! - 鍵の元 (共通の秘密から導く。[`crate::phone_tenko::Secret`]) が無ければ 503。claim はコードを使い切る前に確かめる
+//! - エラーの本文は空。DB の失敗だけを固定の語でログに出す
+
+use alc_core_wasm::TenantId;
+use alc_worker_db::{PgClient, TxOutput};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio_postgres::types::Type;
+use tokio_postgres::Error;
+use uuid::Uuid;
+
+use crate::phone_tenko::{match_answers, to_hex, Answer};
+use crate::AppState;
+
+/// 1 回の検算で受ける答えの数の上限
+pub const MAX_ANSWERS: usize = 100;
+/// 機種名の長さの上限 (文字。DB の CHECK と同じ)
+const MAX_LABEL_LEN: usize = 64;
+/// 会社なしの 2 本の本文の上限 (バイト)
+const PUBLIC_BODY_LIMIT: usize = 4096;
+
+pub mod sql {
+    /// 在籍 (`e` = employees): 削除されておらず、退職日の当日まで (JST)。
+    /// 画面の `web/app/utils/employee-in-service.ts` と同じ規則
+    const IN_SERVICE: &str = "e.deleted_at IS NULL \
+         AND (e.retire_date IS NULL OR e.retire_date >= (now() AT TIME ZONE 'Asia/Tokyo')::date)";
+
+    /// 在籍の社員にだけコードを出す (居なければ 0 行)
+    pub const INSERT_CODE: &str = const_format::concatcp!(
+        "INSERT INTO alc_api.employee_phones (tenant_id, employee_id, code_hash, code_expires_at) \
+         SELECT e.tenant_id, e.id, $3, now() + interval '10 minutes' FROM alc_api.employees e \
+         WHERE e.tenant_id = $1 AND e.id = $2 AND ",
+        IN_SERVICE,
+        " RETURNING code_expires_at"
+    );
+
+    pub const LIST: &str = "SELECT id, label, registered_at FROM alc_api.employee_phones \
+         WHERE tenant_id = $1 AND employee_id = $2 AND registered_at IS NOT NULL ORDER BY registered_at, id";
+
+    pub const DELETE: &str = "DELETE FROM alc_api.employee_phones WHERE tenant_id = $1 AND id = $2";
+
+    /// コードを使い切る (alc-migrations 292 の SECURITY DEFINER の関数。無い・使用済み・期限切れは 0 行)
+    pub const CLAIM: &str = "SELECT tenant_id, phone_id FROM alc_api.employee_phone_claim($1, $2)";
+
+    /// 検算で当てる携帯: 登録済みで、持ち主が在籍
+    pub const VERIFY_PHONES: &str = const_format::concatcp!(
+        "SELECT p.id, e.id, e.name, e.nfc_id FROM alc_api.employee_phones p \
+         JOIN alc_api.employees e ON e.tenant_id = p.tenant_id AND e.id = p.employee_id \
+         WHERE p.tenant_id = $1 AND p.registered_at IS NOT NULL AND ",
+        IN_SERVICE,
+        " ORDER BY p.id"
+    );
+}
+
+#[derive(Deserialize)]
+struct EmployeeRef {
+    employee_id: Uuid,
+}
+
+#[derive(Serialize)]
+struct RegisterCode {
+    code: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct Phone {
+    id: Uuid,
+    label: Option<String>,
+    registered_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+struct Claim {
+    code: String,
+    label: String,
+}
+
+#[derive(Serialize)]
+struct Claimed {
+    tenant_id: Uuid,
+    phone_id: Uuid,
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct Unregister {
+    tenant_id: Uuid,
+    phone_id: Uuid,
+    mac: String,
+}
+
+#[derive(Deserialize)]
+struct Verify {
+    answers: Vec<Answer>,
+}
+
+#[derive(Serialize)]
+struct Verified {
+    index: usize,
+    employee_id: Uuid,
+    name: String,
+    nfc_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct VerifyResults {
+    results: Vec<Verified>,
+}
+
+struct VerifyPhone {
+    id: Uuid,
+    employee_id: Uuid,
+    name: String,
+    nfc_id: Option<String>,
+}
+
+/// tenant_tx から持ち出す値 (`TxOutput` は外の型に付けられないので包む)
+struct Out<T>(T);
+impl<T: Send + 'static> TxOutput for Out<T> {}
+
+async fn insert_code(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    code_hash: String,
+) -> Result<Option<DateTime<Utc>>, Error> {
+    let out = pg
+        .tenant_tx(tenant_id, move |tx| {
+            Box::pin(async move {
+                let row = tx
+                    .query_typed_opt(
+                        sql::INSERT_CODE,
+                        &[
+                            (&tenant_id, Type::UUID),
+                            (&employee_id, Type::UUID),
+                            (&code_hash, Type::TEXT),
+                        ],
+                    )
+                    .await?;
+                Ok(Out(row.map(|r| r.get(0))))
+            })
+        })
+        .await?;
+    Ok(out.0)
+}
+
+async fn list_phones(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<Vec<Phone>, Error> {
+    let out = pg
+        .tenant_tx(tenant_id, move |tx| {
+            Box::pin(async move {
+                let params = [
+                    (&tenant_id as _, Type::UUID),
+                    (&employee_id as _, Type::UUID),
+                ];
+                let rows = tx.query_typed(sql::LIST, &params).await?;
+                let phone = |r: &tokio_postgres::Row| Phone {
+                    id: r.get(0),
+                    label: r.get(1),
+                    registered_at: r.get(2),
+                };
+                Ok(Out(rows.iter().map(phone).collect()))
+            })
+        })
+        .await?;
+    Ok(out.0)
+}
+
+/// 消した行が在ったか
+async fn delete_phone(pg: &mut PgClient, tenant_id: Uuid, id: Uuid) -> Result<bool, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let params = [(&tenant_id as _, Type::UUID), (&id as _, Type::UUID)];
+            Ok(tx.execute_typed(sql::DELETE, &params).await? > 0)
+        })
+    })
+    .await
+}
+
+/// 会社はコードから決まるので、transaction の tenant は nil (どの会社の行も RLS で見えない)
+async fn claim_code(
+    pg: &mut PgClient,
+    code_hash: String,
+    label: String,
+) -> Result<Option<(Uuid, Uuid)>, Error> {
+    let out = pg
+        .tenant_tx(Uuid::nil(), move |tx| {
+            Box::pin(async move {
+                let params = [(&code_hash as _, Type::TEXT), (&label as _, Type::TEXT)];
+                let row = tx.query_typed_opt(sql::CLAIM, &params).await?;
+                Ok(Out(row.map(|r| (r.get(0), r.get(1)))))
+            })
+        })
+        .await?;
+    Ok(out.0)
+}
+
+async fn verify_phones(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<VerifyPhone>, Error> {
+    let out = pg
+        .tenant_tx(tenant_id, move |tx| {
+            Box::pin(async move {
+                let params = [(&tenant_id as _, Type::UUID)];
+                let rows = tx.query_typed(sql::VERIFY_PHONES, &params).await?;
+                let phone = |r: &tokio_postgres::Row| VerifyPhone {
+                    id: r.get(0),
+                    employee_id: r.get(1),
+                    name: r.get(2),
+                    nfc_id: r.get(3),
+                };
+                Ok(Out(rows.iter().map(phone).collect()))
+            })
+        })
+        .await?;
+    Ok(out.0)
+}
+
+/// DB に置くのはコードの SHA-256 だけ
+fn code_hash(code: &str) -> String {
+    to_hex(&Sha256::digest(code.as_bytes()))
+}
+
+async fn register_code(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    body: Result<Json<EmployeeRef>, JsonRejection>,
+) -> Result<Json<RegisterCode>, StatusCode> {
+    // 鍵の元が無ければ、読んでも登録できない QR を出さない
+    state.phone.secret()?;
+    let Json(body) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let code = URL_SAFE_NO_PAD.encode(random);
+    let mut pg = state.pg.lock().await;
+    let expires_at = insert_code(&mut pg, tenant_id, body.employee_id, code_hash(&code))
+        .await
+        .map_err(|e| state.db_fail("phone register-code", &e))?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(RegisterCode { code, expires_at }))
+}
+
+async fn list(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    query: Result<Query<EmployeeRef>, QueryRejection>,
+) -> Result<Json<Vec<Phone>>, StatusCode> {
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut pg = state.pg.lock().await;
+    list_phones(&mut pg, tenant_id, query.employee_id)
+        .await
+        .map(Json)
+        .map_err(|e| state.db_fail("phone list", &e))
+}
+
+async fn remove(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Result<StatusCode, StatusCode> {
+    let Path(id) = id.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut pg = state.pg.lock().await;
+    let deleted = delete_phone(&mut pg, tenant_id, id)
+        .await
+        .map_err(|e| state.db_fail("phone delete", &e))?;
+    deleted
+        .then_some(StatusCode::NO_CONTENT)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+/// 機種名: 前後の空白を除いて 1〜64 文字、制御文字なし (外れると DB がエラーにする)
+fn valid_label(label: &str) -> Option<String> {
+    let label = label.trim();
+    let ok = (1..=MAX_LABEL_LEN).contains(&label.chars().count())
+        && !label.chars().any(char::is_control);
+    ok.then(|| label.to_owned())
+}
+
+async fn claim(
+    State(state): State<AppState>,
+    body: Result<Json<Claim>, JsonRejection>,
+) -> Result<Json<Claimed>, StatusCode> {
+    // コードを使い切る前に確かめる
+    let secret = state.phone.secret()?;
+    let Json(body) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let label = valid_label(&body.label).ok_or(StatusCode::BAD_REQUEST)?;
+    let mut pg = state.pg.lock().await;
+    let (tenant_id, phone_id) = claim_code(&mut pg, code_hash(&body.code), label)
+        .await
+        .map_err(|e| state.db_fail("phone claim", &e))?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(Claimed {
+        tenant_id,
+        phone_id,
+        key: STANDARD.encode(secret.phone_key(tenant_id, phone_id).0),
+    }))
+}
+
+async fn unregister(
+    State(state): State<AppState>,
+    body: Result<Json<Unregister>, JsonRejection>,
+) -> Result<StatusCode, StatusCode> {
+    let secret = state.phone.secret()?;
+    let Json(body) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mac = STANDARD
+        .decode(&body.mac)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (tenant_id, phone_id) = (body.tenant_id, body.phone_id);
+    // 署名が通るまで DB に触れない
+    if !secret
+        .phone_key(tenant_id, phone_id)
+        .verify_unregister(tenant_id, phone_id, &mac)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut pg = state.pg.lock().await;
+    // 管理者が先に消していても成功 (携帯はこれを受けてから自分の鍵を消す)
+    delete_phone(&mut pg, tenant_id, phone_id)
+        .await
+        .map_err(|e| state.db_fail("phone unregister", &e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn verify(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    body: Result<Json<Verify>, JsonRejection>,
+) -> Result<Json<VerifyResults>, StatusCode> {
+    let secret = state.phone.secret()?;
+    let Json(Verify { answers }) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if answers.len() > MAX_ANSWERS {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut pg = state.pg.lock().await;
+    let phones = verify_phones(&mut pg, tenant_id)
+        .await
+        .map_err(|e| state.db_fail("phone verify", &e))?;
+    let ids: Vec<Uuid> = phones.iter().map(|p| p.id).collect();
+    let results = match_answers(&state.phone, secret, tenant_id, &answers, &ids)
+        .into_iter()
+        .map(|(index, phone)| Verified {
+            index,
+            employee_id: phones[phone].employee_id,
+            name: phones[phone].name.clone(),
+            nfc_id: phones[phone].nfc_id.clone(),
+        })
+        .collect();
+    Ok(Json(VerifyResults { results }))
+}
+
+/// `X-User-Role` がちょうど 1 つの `admin` のときだけ通す (無い・ほか・2 つ以上は 403)。
+/// auth-worker の画面用の proxy だけが、検証済みの JWT の役割を入れる (端末の鍵の要求には付かない)
+async fn require_admin(req: Request, next: Next) -> Result<Response, StatusCode> {
+    let mut roles = req.headers().get_all("X-User-Role").iter();
+    match (roles.next(), roles.next()) {
+        (Some(role), None) if role.as_bytes() == b"admin" => Ok(next.run(req).await),
+        _ => Err(StatusCode::FORBIDDEN),
+    }
+}
+
+/// 会社 (`X-Tenant-ID`) の要る口
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/employee-phones/register-codes", post(register_code))
+        .route("/employee-phones", get(list))
+        .route("/employee-phones/{id}", delete(remove))
+        .route_layer(middleware::from_fn(require_admin))
+        .route("/phone-tenko/verify", post(verify))
+}
+
+/// 会社なしの口。**この 2 本だけ** (コードか携帯の鍵の署名で会社が決まる。`X-Tenant-ID` は在っても見ない)
+pub fn public_router() -> Router<AppState> {
+    Router::new()
+        .route("/employee-phones/claim", post(claim))
+        .route("/employee-phones/unregister", post(unregister))
+        .route_layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels() {
+        assert_eq!(valid_label(" Pixel 9 ").as_deref(), Some("Pixel 9"));
+        assert!(valid_label(&"あ".repeat(64)).is_some());
+        for bad in ["", "  ", "a\0b", &"あ".repeat(65)] {
+            assert_eq!(valid_label(bad), None);
+        }
+    }
+}
