@@ -123,6 +123,7 @@ struct Verified {
     employee_id: Uuid,
     name: String,
     nfc_id: Option<String>,
+    handle: String,
 }
 
 #[derive(Serialize)]
@@ -367,6 +368,7 @@ async fn verify(
             employee_id: phones[phone].employee_id,
             name: phones[phone].name.clone(),
             nfc_id: phones[phone].nfc_id.clone(),
+            handle: secret.handle(tenant_id, phones[phone].id),
         })
         .collect();
     Ok(Json(VerifyResults { results }))

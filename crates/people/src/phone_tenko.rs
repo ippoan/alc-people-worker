@@ -3,6 +3,7 @@
 //! - 元 = `HMAC(共通の秘密 INTERNAL_SHARED_SECRET, "alc-phone-tenko-root-v1")`。共通の秘密そのものは、この 1 段より先で使わない ([`Secret::new`])
 //! - 点呼端末が電波で出す値 = `HMAC(元, "beacon" + 会社 + 何分目か)` の先頭 8 バイト ([`GET /phone-tenko/values`](values_router))
 //! - 携帯の鍵 = `HMAC(元, "phone-key" + 会社 + 登録の行)`。**どこにも保存しない** (要求ごとに導いて捨てる)
+//! - 携帯の見分けの印 = `HMAC(元, "phone-handle" + 会社 + 登録の行)` の先頭 8 バイト (要求をまたいで同じ。画面が同じ人の 2 台を見分ける)
 //! - 携帯の答えの署名 = `HMAC(携帯の鍵, "alc-phone-tenko-v1" + 値 + 状態 + 乱数)` の先頭 12 バイト
 //! - 本人の削除の署名 = `HMAC(携帯の鍵, "alc-phone-unregister-v1" + 会社 + 登録の行)` の全 32 バイト
 //!
@@ -79,9 +80,19 @@ impl Secret {
         keyed(&self.0, &format!("beacon{tenant_id}{minute}"))
     }
 
+    /// 携帯 1 台ごとに決まる値
+    fn per_phone(&self, purpose: &str, tenant_id: Uuid, phone_id: Uuid) -> [u8; 32] {
+        let message = format!("{purpose}{tenant_id}{phone_id}");
+        keyed(&self.0, &message).finalize().into_bytes().into()
+    }
+
     pub fn phone_key(&self, tenant_id: Uuid, phone_id: Uuid) -> PhoneKey {
-        let message = format!("phone-key{tenant_id}{phone_id}");
-        PhoneKey(keyed(&self.0, &message).finalize().into_bytes().into())
+        PhoneKey(self.per_phone("phone-key", tenant_id, phone_id))
+    }
+
+    /// 携帯の見分けの印 (小文字の 16 進 16 桁)
+    pub fn handle(&self, tenant_id: Uuid, phone_id: Uuid) -> String {
+        to_hex(&self.per_phone("phone-handle", tenant_id, phone_id)[..8])
     }
 }
 
@@ -269,6 +280,10 @@ mod tests {
             to_hex(&secret.phone_key(TENANT, PHONE).0),
             "3a01bf19c31f174ba753826fb47fbd160e0bca4f9f2b47811f84fb0cff0ef62b"
         );
+        // 期待値は python の hmac で計算。携帯か会社が違えば違う
+        assert_eq!(secret.handle(TENANT, PHONE), "954cd53c8ab224b8");
+        assert_ne!(secret.handle(TENANT, TENANT), "954cd53c8ab224b8");
+        assert_ne!(secret.handle(PHONE, PHONE), "954cd53c8ab224b8");
         let beacon = secret.beacon(TENANT, 30_000_000).finalize().into_bytes();
         assert_eq!(to_hex(&beacon[..8]), "41de9ea801275db8");
     }

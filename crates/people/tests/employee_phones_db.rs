@@ -38,11 +38,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `ago` 分前に点呼端末が出していた値
-fn beacon(tenant: Uuid, ago: i64) -> Vec<u8> {
-    let message = format!("beacon{tenant}{}", NOW_MS / 60_000 - ago);
+/// 元から導いた値の先頭 8 バイト
+fn derived(message: String) -> Vec<u8> {
     let root = hmac(PHONE_SECRET.as_bytes(), &[b"alc-phone-tenko-root-v1"]);
     hmac(&root, &[message.as_bytes()])[..8].to_vec()
+}
+
+/// `ago` 分前に点呼端末が出していた値
+fn beacon(tenant: Uuid, ago: i64) -> Vec<u8> {
+    derived(format!("beacon{tenant}{}", NOW_MS / 60_000 - ago))
 }
 
 /// 登録を終えた携帯
@@ -100,7 +104,10 @@ async fn claim(app: &App, code: &str, label: &str) -> Got {
 }
 
 async fn register(app: &App, t: Uuid, e: Uuid, label: &str) -> Phone {
-    let got = claim(app, &code(app, t, e).await, label).await;
+    claimed(claim(app, &code(app, t, e).await, label).await, t)
+}
+
+fn claimed(got: Got, t: Uuid) -> Phone {
     assert_eq!(got.status, 200);
     let j = got.json();
     let uuid = |k: &str| j[k].as_str().unwrap().parse::<Uuid>().unwrap();
@@ -170,12 +177,11 @@ async fn register_list_and_verify() {
     let list = |t| call_with(&app, "GET", &list_uri, Some(t), ADMIN, None);
     assert_eq!(list(t).await.json(), json!([]));
 
-    let first = claim(&app, issued_code, " Pixel 9 ").await;
-    assert_eq!(first.status, 200);
+    let first = claimed(claim(&app, issued_code, " Pixel 9 ").await, t);
     let second = register(&app, t, e, "Galaxy").await;
     let phones = list(t).await.json();
     assert_eq!(phones.as_array().unwrap().len(), 2);
-    assert_eq!(phones[0]["id"], first.json()["phone_id"]);
+    assert_eq!(phones[0]["id"], json!(first.id));
     assert_eq!(phones[0]["label"], "Pixel 9");
     assert!(phones[0]["registered_at"].is_string());
     assert_eq!(list(other).await.json(), json!([]));
@@ -202,12 +208,24 @@ async fn register_list_and_verify() {
         upper_value,
         second.answer(-1),
         second.answer(0),
+        first.answer(0),
     ];
-    let hit = |i: usize| json!({ "index": i, "employee_id": e, "name": "甲 太郎", "nfc_id": "2023040120280331" });
-    assert_eq!(
-        verify(&app, t, &answers).await,
-        json!([hit(1), hit(2), hit(9)])
-    );
+    let handle = |p: &Phone| hex(&derived(format!("phone-handle{t}{}", p.id)));
+    // 同じ人の 2 台は handle だけが違う。携帯の ID と鍵は入らない (完全一致)
+    let hit = |i: usize, p: &Phone| json!({ "index": i, "employee_id": e, "name": "甲 太郎", "nfc_id": "2023040120280331", "handle": handle(p) });
+    assert_ne!(handle(&first), handle(&second));
+    // 別の要求でも同じ
+    for _ in 0..2 {
+        assert_eq!(
+            verify(&app, t, &answers).await,
+            json!([
+                hit(1, &second),
+                hit(2, &second),
+                hit(9, &second),
+                hit(10, &first)
+            ])
+        );
+    }
     // 他社の点呼端末からは名前が返らない (その会社の値に答えさせても)
     assert_eq!(verify(&app, other, &answers).await, json!([]));
     let moved = Phone {
