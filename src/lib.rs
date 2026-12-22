@@ -17,12 +17,18 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode};
 use futures_util::lock::Mutex;
-use people::phone_tenko::{values_router, PhoneTenko, Secret, SECRET_NAME, VALUES_PATH};
+use people::phone_tenko::{values_router, PhoneTenko, Secret, SECRET_PATHS, VALUES_PATH};
 use people::{router, AppState, LogSink};
 use tower_service::Service;
+use wasm_bindgen::JsValue;
+use worker::js_sys::Reflect;
 use worker::{
-    console_error, event, Context, Date, Env, HttpRequest, Result, WorkerVersionMetadata,
+    console_error, event, Context, Date, Env, HttpRequest, Result, SecretStore,
+    WorkerVersionMetadata,
 };
+
+/// 携帯で点呼の鍵の元を導く共通の秘密 (Secrets Store。auth-worker と同じ entry。本番だけの binding)
+const SHARED_SECRET_BINDING: &str = "INTERNAL_SHARED_SECRET";
 
 fn log_sink() -> LogSink {
     Arc::new(|message| console_error!("{message}"))
@@ -50,17 +56,53 @@ fn with_version(mut resp: Response<Body>, env: &Env) -> Response<Body> {
     resp
 }
 
-/// 携帯で点呼の鍵の元 (worker の secret。無い・短ければ口が 503 にする) といまの時刻。要求ごとに作る
-fn phone_tenko(env: &Env) -> PhoneTenko {
+/// 共通の秘密の値。読めなければ理由を固定の語でログに出して `None` (口が 503 にする)
+async fn shared_secret(env: &Env) -> Option<String> {
+    let store = match env.secret_store(SHARED_SECRET_BINDING) {
+        Ok(store) => store,
+        // `Env::secret_store` は binding の JS の型の名前が `Fetcher` でないと断る (2026-12-20 から、配信し直した版では
+        // 名前が違う。ippoan/alc-lineworks-worker と同じ形)。binding が在れば、名前を見ずに使う
+        Err(_) => {
+            let raw = Reflect::get(env, &JsValue::from_str(SHARED_SECRET_BINDING))
+                .ok()
+                .filter(|v| !v.is_undefined());
+            let Some(raw) = raw else {
+                console_error!("people: shared secret: no binding");
+                return None;
+            };
+            SecretStore::from(raw)
+        }
+    };
+    match store.get().await {
+        Ok(Some(value)) => Some(value),
+        Ok(None) => {
+            console_error!("people: shared secret: no value");
+            None
+        }
+        Err(_) => {
+            console_error!("people: shared secret: get failed");
+            None
+        }
+    }
+}
+
+/// 携帯で点呼の鍵の元 (無い・短ければ口が 503 にする) といまの時刻。要求ごとに作る。
+/// 秘密を読むのは要る口 ([`SECRET_PATHS`]) だけで、ほかの口の要求では読みに行かない
+async fn phone_tenko(env: &Env, path: &str) -> PhoneTenko {
+    let shared = if SECRET_PATHS.contains(&path) {
+        shared_secret(env).await
+    } else {
+        None
+    };
     PhoneTenko {
-        secret: Secret::new(env.secret(SECRET_NAME).ok().map(|s| s.to_string())),
+        secret: Secret::new(shared),
         now_ms: Date::now().as_millis() as i64,
     }
 }
 
 #[event(fetch)]
 async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Body>> {
-    let phone = phone_tenko(&env);
+    let phone = phone_tenko(&env, req.uri().path()).await;
     // 携帯で点呼の値の口だけは DB につながない (点呼端末が数分おきに取りに来る)
     if req.uri().path() == VALUES_PATH {
         let resp = match values_router().with_state(phone).call(req).await {

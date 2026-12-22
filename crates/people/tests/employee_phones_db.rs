@@ -41,7 +41,8 @@ fn hex(bytes: &[u8]) -> String {
 /// `ago` 分前に点呼端末が出していた値
 fn beacon(tenant: Uuid, ago: i64) -> Vec<u8> {
     let message = format!("beacon{tenant}{}", NOW_MS / 60_000 - ago);
-    hmac(PHONE_SECRET.as_bytes(), &[message.as_bytes()])[..8].to_vec()
+    let root = hmac(PHONE_SECRET.as_bytes(), &[b"alc-phone-tenko-root-v1"]);
+    hmac(&root, &[message.as_bytes()])[..8].to_vec()
 }
 
 /// 登録を終えた携帯

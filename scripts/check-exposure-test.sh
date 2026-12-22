@@ -62,6 +62,7 @@ mutate "staging に hyperdrive (本番の DB へ届く binding) を足す" \
   's = s.replace("[env.staging.observability]", "[[env.staging.hyperdrive]]\nbinding = \"PEOPLE_HYPERDRIVE\"\nid = \"x\"\n\n[env.staging.observability]", 1)'
 mutate "staging の services が本番の Worker を指す (いまは無いが、足したときの検査)" \
   's += "\n[[services]]\nbinding = \"X\"\nservice = \"x-prod\"\n\n[[env.staging.services]]\nbinding = \"X\"\nservice = \"x-prod\"\n"'
-
+mutate "staging から本番の共通の秘密を指す" \
+  's += "\n[[env.staging.secrets_store_secrets]]\nbinding = \"INTERNAL_SHARED_SECRET\"\nstore_id = \"x\"\nsecret_name = \"INTERNAL_SHARED_SECRET\"\n"'
 
 exit "$fail"

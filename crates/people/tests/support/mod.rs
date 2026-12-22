@@ -240,7 +240,7 @@ impl App {
     }
 }
 
-/// テストの鍵の元 (秘密ではない)
+/// テストの共通の秘密 (秘密ではない)
 pub const PHONE_SECRET: &str = "phone-tenko-test-secret-32-bytes";
 /// テストのいまの時刻 (30,000,000 分目の途中)
 pub const NOW_MS: i64 = 30_000_000 * 60_000 + 12_345;

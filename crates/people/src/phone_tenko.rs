@@ -1,7 +1,8 @@
 //! 携帯で点呼の値・鍵・署名 (Refs ippoan/alc-app#1237)。DB に触れない部分だけを置く (登録と検算の口は [`crate::employee_phones`])。
 //!
-//! - 点呼端末が電波で出す値 = `HMAC(secret, "beacon" + 会社 + 何分目か)` の先頭 8 バイト ([`GET /phone-tenko/values`](values_router))
-//! - 携帯の鍵 = `HMAC(secret, "phone-key" + 会社 + 登録の行)`。**どこにも保存しない** (要求ごとに導いて捨てる)
+//! - 元 = `HMAC(共通の秘密 INTERNAL_SHARED_SECRET, "alc-phone-tenko-root-v1")`。共通の秘密そのものは、この 1 段より先で使わない ([`Secret::new`])
+//! - 点呼端末が電波で出す値 = `HMAC(元, "beacon" + 会社 + 何分目か)` の先頭 8 バイト ([`GET /phone-tenko/values`](values_router))
+//! - 携帯の鍵 = `HMAC(元, "phone-key" + 会社 + 登録の行)`。**どこにも保存しない** (要求ごとに導いて捨てる)
 //! - 携帯の答えの署名 = `HMAC(携帯の鍵, "alc-phone-tenko-v1" + 値 + 状態 + 乱数)` の先頭 12 バイト
 //! - 本人の削除の署名 = `HMAC(携帯の鍵, "alc-phone-unregister-v1" + 会社 + 登録の行)` の全 32 バイト
 //!
@@ -20,9 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
 
-/// worker の secret の名前 (`env.secret`。secret_store では読まない)
-pub const SECRET_NAME: &str = "PHONE_TENKO_SECRET";
-/// secret の長さの下限 (バイト)。短ければ無いのと同じ扱い
+/// 共通の秘密の長さの下限 (バイト)。短ければ無いのと同じ扱い
 pub const MIN_SECRET_LEN: usize = 32;
 const MINUTE_MS: i64 = 60_000;
 /// まとめて返す値の数 (いまの分から)
@@ -30,6 +29,7 @@ const VALUES_COUNT: i64 = 5;
 /// 検算で受ける値の数 (いまの分と、その前の 2 つ)
 const ACCEPTED_COUNT: i64 = 3;
 const VALUE_LEN: usize = 8;
+const ROOT_PURPOSE: &str = "alc-phone-tenko-root-v1";
 const ANSWER_PURPOSE: &[u8] = b"alc-phone-tenko-v1";
 const UNREGISTER_PURPOSE: &str = "alc-phone-unregister-v1";
 
@@ -63,28 +63,25 @@ fn from_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// 鍵の元。`Debug` は付けない (中身をログに出す口を作らない)
+/// 携帯で点呼だけの元 (32 バイト)。`Debug` は付けない (中身をログに出す口を作らない)
 #[derive(Clone)]
-pub struct Secret(String);
+pub struct Secret([u8; 32]);
 
 impl Secret {
-    /// 無い・短い → `None` (空の鍵で動かさない)
-    pub fn new(raw: Option<String>) -> Option<Self> {
-        raw.filter(|s| s.len() >= MIN_SECRET_LEN).map(Self)
+    /// 共通の秘密から元を導く。無い・短い → `None` (空の鍵で動かさない)
+    pub fn new(shared: Option<String>) -> Option<Self> {
+        let shared = shared.filter(|s| s.len() >= MIN_SECRET_LEN)?;
+        let root = keyed(shared.as_bytes(), ROOT_PURPOSE).finalize();
+        Some(Self(root.into_bytes().into()))
     }
 
     fn beacon(&self, tenant_id: Uuid, minute: i64) -> HmacSha256 {
-        keyed(self.0.as_bytes(), &format!("beacon{tenant_id}{minute}"))
+        keyed(&self.0, &format!("beacon{tenant_id}{minute}"))
     }
 
     pub fn phone_key(&self, tenant_id: Uuid, phone_id: Uuid) -> PhoneKey {
         let message = format!("phone-key{tenant_id}{phone_id}");
-        PhoneKey(
-            keyed(self.0.as_bytes(), &message)
-                .finalize()
-                .into_bytes()
-                .into(),
-        )
+        PhoneKey(keyed(&self.0, &message).finalize().into_bytes().into())
     }
 }
 
@@ -205,6 +202,16 @@ async fn values(
 
 pub const VALUES_PATH: &str = "/api/phone-tenko/values";
 
+/// 鍵の元が要る口。worker は**この path の要求でだけ**共通の秘密を読む (ほかの口は、秘密が読めなくても動く。
+/// 携帯の一覧と管理者の削除も要らない)
+pub const SECRET_PATHS: &[&str] = &[
+    VALUES_PATH,
+    "/api/phone-tenko/verify",
+    "/api/employee-phones/register-codes",
+    "/api/employee-phones/claim",
+    "/api/employee-phones/unregister",
+];
+
 /// 値の口だけの router。**DB につながない**ので、worker は接続の前にここへ分ける ([`VALUES_PATH`])
 pub fn values_router() -> Router<PhoneTenko> {
     Router::new()
@@ -243,15 +250,27 @@ mod tests {
         assert!(!key().verify_unregister(PHONE, TENANT, &mac));
     }
 
+    /// 元は共通の秘密から 1 段導いたもので、共通の秘密そのものではない (期待値は python の hmac で計算)
+    #[test]
+    fn root_is_derived_from_the_shared_secret() {
+        let shared = "phone-tenko-test-secret-32-bytes";
+        let root = Secret::new(Some(shared.to_owned())).unwrap().0;
+        assert_eq!(
+            to_hex(&root),
+            "a174f8f5fa5b7f92a63071eeee3699adde0a72d21556c47f9356ea354760548a"
+        );
+        assert_ne!(root.as_slice(), shared.as_bytes());
+    }
+
     #[test]
     fn derived_values_are_pinned() {
         let secret = Secret::new(Some("phone-tenko-test-secret-32-bytes".to_owned())).unwrap();
         assert_eq!(
             to_hex(&secret.phone_key(TENANT, PHONE).0),
-            "43321ca4ddb7b3df303e2335b0e7f451e2039647394e91a8b0a3c790dafccfdd"
+            "3a01bf19c31f174ba753826fb47fbd160e0bca4f9f2b47811f84fb0cff0ef62b"
         );
         let beacon = secret.beacon(TENANT, 30_000_000).finalize().into_bytes();
-        assert_eq!(to_hex(&beacon[..8]), "17db67c3c0408998");
+        assert_eq!(to_hex(&beacon[..8]), "41de9ea801275db8");
     }
 
     #[test]
