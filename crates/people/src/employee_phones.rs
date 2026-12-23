@@ -8,10 +8,12 @@
 //! | `POST /employee-phones/claim` | **会社なし** ([`public_router`])。コードだけで会社が決まり、携帯の鍵を返す |
 //! | `POST /employee-phones/unregister` | **会社なし**。携帯の鍵の署名を確かめた後だけ消す (行がもう無くても 204) |
 //! | `POST /employee-phones/support` | **会社なし**。携帯の鍵の署名が合い、登録済みで持ち主が在籍なら 204。auth-worker がサポートの鍵を出す前に聞く (外の proxy の表には載せない) |
-//! | `POST /phone-tenko/verify` | 点呼端末。通った答えだけに社員を返す。落ちた答えは件数も理由も返さない |
+//! | `POST /phone-tenko/verify` | 点呼端末。通った答えだけに社員を返す。落ちた答えは件数も理由も返さない。`card_id` を添えたら、通った携帯の中のカード (交通系 IC) として覚える |
 //!
 //! - 検算は毎回 DB から読む。携帯の一覧も導いた鍵も要求をまたいで持たない (削除の直後から名前が返らない)
 //! - 鍵の元 (共通の秘密から導く。[`crate::phone_tenko::Secret`]) が無ければ 503。claim はコードを使い切る前に確かめる
+//! - 携帯の中のカードは登録の行に印 (SHA-256) だけを持つ。登録を消すと一緒に消え、普通のカードに戻る。
+//!   使うのはカードの照会 (`timecard::lookup_handler`) で、**台帳に無いと分かった後だけ** ([`is_companion_card`])
 //! - エラーの本文は空。DB の失敗だけを固定の語でログに出す
 
 use alc_core_wasm::TenantId;
@@ -33,6 +35,7 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::phone_tenko::{match_answers, to_hex, Answer};
+use crate::timecard::normalize_card_id;
 use crate::AppState;
 
 /// 1 回の検算で受ける答えの数の上限
@@ -80,6 +83,24 @@ pub mod sql {
          JOIN alc_api.employees e ON e.tenant_id = p.tenant_id AND e.id = p.employee_id \
          WHERE p.tenant_id = $1 AND p.id = $2 AND p.registered_at IS NOT NULL AND ",
         IN_SERVICE
+    );
+
+    /// 携帯の中のカードを覚える ($2 = 携帯、$3 = 印、$4 = 正規化した番号)。ほかの携帯に付いた同じ印は外す
+    /// (登録し直した携帯の古い行が残っていても、いまの登録を消せば普通のカードに戻る)。
+    /// 台帳のカード・免許証には付けない
+    pub const REMEMBER_CARD: &str = "UPDATE alc_api.employee_phones \
+         SET companion_card_hash = CASE WHEN id = $2 THEN $3 END \
+         WHERE tenant_id = $1 AND (id = $2 OR companion_card_hash = $3) \
+         AND NOT EXISTS (SELECT 1 FROM alc_api.timecard_cards c WHERE c.tenant_id = $1 AND c.card_id = $4) \
+         AND NOT EXISTS (SELECT 1 FROM alc_api.employees n WHERE n.tenant_id = $1 AND n.nfc_id = $4)";
+
+    /// 登録済みで、持ち主が在籍の携帯の中のカードか (違えば 0 行)
+    pub const COMPANION_CARD: &str = const_format::concatcp!(
+        "SELECT p.id FROM alc_api.employee_phones p \
+         JOIN alc_api.employees e ON e.tenant_id = p.tenant_id AND e.id = p.employee_id \
+         WHERE p.tenant_id = $1 AND p.companion_card_hash = $2 AND p.registered_at IS NOT NULL AND ",
+        IN_SERVICE,
+        " LIMIT 1"
     );
 }
 
@@ -133,6 +154,8 @@ struct Support {
 #[derive(Deserialize)]
 struct Verify {
     answers: Vec<Answer>,
+    /// 携帯と一緒に読めた、台帳に無いカード。答えが 1 つだけ通ったときに覚える
+    card_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -273,6 +296,52 @@ async fn verify_phones(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<VerifyP
     Ok(out.0)
 }
 
+/// カードの印。`card_id` は正規化済み ([`normalize_card_id`])
+fn card_hash(tenant_id: Uuid, card_id: &str) -> String {
+    to_hex(&Sha256::digest(format!("{tenant_id}{card_id}")))
+}
+
+async fn remember_card(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    phone_id: Uuid,
+    card_id: String,
+) -> Result<(), Error> {
+    let hash = card_hash(tenant_id, &card_id);
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let params = [
+                (&tenant_id as _, Type::UUID),
+                (&phone_id as _, Type::UUID),
+                (&hash as _, Type::TEXT),
+                (&card_id as _, Type::TEXT),
+            ];
+            tx.execute_typed(sql::REMEMBER_CARD, &params).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// 登録済みの携帯の中のカードか。★ 先に台帳を見て、無いと分かったカードにだけ使う (読むだけ)
+pub async fn is_companion_card(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    card_id: &str,
+) -> Result<bool, Error> {
+    let hash = card_hash(tenant_id, &normalize_card_id(card_id));
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let params = [(&tenant_id as _, Type::UUID), (&hash as _, Type::TEXT)];
+            Ok(tx
+                .query_typed_opt(sql::COMPANION_CARD, &params)
+                .await?
+                .is_some())
+        })
+    })
+    .await
+}
+
 /// DB に置くのはコードの SHA-256 だけ
 fn code_hash(code: &str) -> String {
     to_hex(&Sha256::digest(code.as_bytes()))
@@ -410,7 +479,7 @@ async fn verify(
     body: Result<Json<Verify>, JsonRejection>,
 ) -> Result<Json<VerifyResults>, StatusCode> {
     let secret = state.phone.secret()?;
-    let Json(Verify { answers }) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Json(Verify { answers, card_id }) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
     if answers.len() > MAX_ANSWERS {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -419,7 +488,16 @@ async fn verify(
         .await
         .map_err(|e| state.db_fail("phone verify", &e))?;
     let ids: Vec<Uuid> = phones.iter().map(|p| p.id).collect();
-    let results = match_answers(&state.phone, secret, tenant_id, &answers, &ids)
+    let matched = match_answers(&state.phone, secret, tenant_id, &answers, &ids);
+    let card_id = card_id
+        .map(|c| normalize_card_id(&c))
+        .filter(|c| !c.is_empty());
+    if let ([(_, phone)], Some(card_id)) = (matched.as_slice(), card_id) {
+        remember_card(&mut pg, tenant_id, ids[*phone], card_id)
+            .await
+            .map_err(|e| state.db_fail("phone card", &e))?;
+    }
+    let results = matched
         .into_iter()
         .map(|(index, phone)| Verified {
             index,

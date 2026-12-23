@@ -588,6 +588,103 @@ async fn no_secret_is_503() {
     assert_eq!(claim(&ok, &unread, "Q").await.status, 200);
 }
 
+/// 携帯の中のカード (交通系 IC) を覚える・外す
+#[tokio::test]
+async fn companion_card_is_remembered_and_released() {
+    let app = app().await;
+    let (t, other) = (tenant().await, tenant().await);
+    let e = employee(t, "辛 八郎").await;
+    let old = register(&app, t, e, "P").await;
+    let new = register(&app, t, e, "P").await;
+    let tap = |phones: Vec<&Phone>, card: &str| {
+        let answers: Vec<Value> = phones.iter().map(|p| p.answer(0)).collect();
+        let body = json!({ "answers": answers, "card_id": card });
+        let app = &app;
+        async move {
+            let got = call(app, "POST", VERIFY, Some(t), Some(body)).await;
+            assert_eq!(got.status, 200);
+        }
+    };
+    let look = |t: Uuid, card: &'static str| {
+        let app = &app;
+        async move {
+            let body = json!({ "card_id": card });
+            let got = call(
+                app,
+                "POST",
+                "/api/timecard/cards/lookup",
+                Some(t),
+                Some(body),
+            )
+            .await;
+            let body = String::from_utf8(got.body.to_vec()).unwrap();
+            (got.status, body)
+        }
+    };
+    let phone_card = || (404, r#"{"phone_card":true}"#.to_owned());
+    let unknown = || (404, String::new());
+
+    // 空のカード・答えが 1 つに決まらない回では覚えない
+    tap(vec![&new], " : ").await;
+    tap(vec![], "0102030405060708").await;
+    tap(vec![&old, &new], "0102030405060708").await;
+    assert_eq!(look(t, "0102030405060708").await, unknown());
+
+    // 1 回で覚える。書き方が違っても同じカード。番号そのものは残さない。ほかの会社には効かない
+    tap(vec![&old], "01:02:03:04:05:06:07:08").await;
+    assert_eq!(look(t, "0102030405060708").await, phone_card());
+    assert_eq!(look(other, "0102030405060708").await, unknown());
+    let hash: String = admin()
+        .await
+        .query_one(
+            "SELECT companion_card_hash FROM alc_api.employee_phones WHERE id = $1",
+            &[&old.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(hash.len() == 64 && !hash.contains("0102030405060708"));
+
+    // 登録し直した携帯に移る。いまの登録を消せば普通のカードに戻る (古い行が残っていても)
+    tap(vec![&new], "0102030405060708").await;
+    assert_eq!(unregister(&app, new.unregister_body()).await, 204);
+    assert_eq!(look(t, "0102030405060708").await, unknown());
+
+    // IC カードとして登録すれば、その人のカード。登録済みのカードと免許証は覚えない
+    tap(vec![&old], "0102030405060708").await;
+    let add = |card: &str| {
+        let sql = "INSERT INTO alc_api.timecard_cards (tenant_id, employee_id, card_id) VALUES ($1, $2, $3)";
+        let card = card.to_owned();
+        async move { exec(sql, &[&t, &e, &card]).await }
+    };
+    add("0102030405060708").await;
+    assert_eq!(look(t, "0102030405060708").await.0, 200);
+    add("1111111111111111").await;
+    exec(
+        "UPDATE alc_api.employees SET nfc_id = '2023040120280331' WHERE id = $1",
+        &[&e],
+    )
+    .await;
+    tap(vec![&old], "1111111111111111").await;
+    tap(vec![&old], "2023040120280331").await;
+    exec(
+        "DELETE FROM alc_api.timecard_cards WHERE tenant_id = $1",
+        &[&t],
+    )
+    .await;
+    assert_eq!(look(t, "1111111111111111").await, unknown());
+    assert_eq!(look(t, "0102030405060708").await, phone_card());
+
+    // 退職した人の携帯の分は使わない
+    exec(
+        "UPDATE alc_api.employees SET deleted_at = now() WHERE id = $1",
+        &[&e],
+    )
+    .await;
+    assert_eq!(look(t, "0102030405060708").await, unknown());
+    assert!(app.logs().is_empty());
+}
+
 #[tokio::test]
 async fn db_failures_are_fixed_words() {
     let t = tenant().await;
@@ -643,6 +740,13 @@ async fn db_failures_are_fixed_words() {
         assert_eq!(got.status, if reads { read_ok } else { 500 }, "{stage}");
         assert_logs_clean(&app, &secrets);
     }
+    // カードを覚えるときだけ、検算の口も書く
+    let app = build(client_as(READ_ONLY_ROLE).await);
+    let body = json!({ "answers": [phone.answer(0)], "card_id": "0102030405060708" });
+    let got = call(&app, "POST", VERIFY, Some(t), Some(body)).await;
+    assert_eq!((got.status, got.body.len()), (500, 0));
+    assert!(app.logs()[0].starts_with("people: phone card failed: db ("));
+    assert_logs_clean(&app, &secrets);
 }
 
 /// 値の口は AppState (= DB の接続) を持たない router
