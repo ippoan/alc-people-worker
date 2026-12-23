@@ -34,10 +34,11 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
 - 携帯で点呼: 携帯の鍵は共通の秘密 `INTERNAL_SHARED_SECRET` (Secrets Store、本番だけの binding。無い・読めない・32 バイト未満は 503) から 1 段導いた元で要求ごとに作り、DB にもメモリにも残さない。登録の削除は行の DELETE で、
   検算 (`verify`) は毎回 DB から読む (キャッシュを足すと、消した携帯で点呼が進む)。署名の作りは携帯のアプリ (ippoan/AlcoholChecker) と対で、片方だけ変えない。
   秘密を読むのは `phone_tenko::SECRET_PATHS` の口だけ (ほかの口を、秘密の読み取りの失敗に巻き込まない)。共通の秘密を替えると、登録済みの携帯は全部登録し直しになる。
+  携帯の中の交通系 IC は登録の行に印 (`companion_card_hash`) で覚える。書くのは検算に `card_id` を添えたときだけで、照会 (`/timecard/cards/lookup`) は台帳に無いと分かった後に読むだけ (404 の本文 `{"phone_card":true}`)。登録を消せば普通のカードに戻る。
   会社なしの口 (`employee_phones::public_router`) は claim と unregister の 2 本だけ。`/api/phone-tenko/values` は `src/lib.rs` が DB の接続の前で分ける。
 - role は見ない (rust も `X-Tenant-ID` だけ)。**例外は携帯の登録の管理者の 3 本 (`employee_phones::require_admin`、`X-User-Role: admin` だけ)。**端末の鍵で社員を作れるのは点検用の 1 人 (`POST /employees/inspection`、社員番号・名前は固定) だけ。この口に body を受けさせない。
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ。名前付き prepared statement 禁止。Row を tx の外へ出さない。
   WHERE に tenant_id も明示する。SQL の意味は rust の repo と同じにする。`dry_run` は SAVEPOINT へ戻して書かない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 20・timecard_db 11・employees_db 11・hub_db 10・employee_phones_db 9) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 20・timecard_db 11・employees_db 11・hub_db 10・employee_phones_db 10) はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-records-worker と同じ rev)。

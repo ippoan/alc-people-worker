@@ -6,7 +6,8 @@
 //! - `GET /timecard/cards/{id}`・`DELETE /timecard/cards/{id}` (204) — 無ければ 404
 //! - `PUT /timecard/cards/bulk-by-code` — 社員番号キーの一括取り込み (1〜500 件。skip があっても 200。`dry_run` は書かない)
 //! - `POST /timecard/cards/delete-by-card` — 同期で入れたカード 1 枚を外す (範囲外・不在・形不正も 200 + `reason`)
-//! - `POST /timecard/cards/lookup` — カードから社員を返す読み取り専用の口 (未登録・保留・退職は 404)
+//! - `POST /timecard/cards/lookup` — カードから社員を返す読み取り専用の口 (未登録・保留・退職は 404。
+//!   404 のうち、登録済みの携帯の中のカードは本文が `{"phone_card":true}`。`employee_phones` を参照)
 //! - `GET /timecard/punches` (`?employee_id=&date_from=&date_to=&page=&per_page=`) — 打刻の一覧 (`hub_measurements` から導出)
 //! - `GET /timecard/punches/csv` — 同じ打刻の CSV (BOM 付き)
 //!
@@ -24,7 +25,7 @@ use alc_core_wasm::{DeviceDevSlot, TenantId};
 use alc_worker_db::{PgClient, TenantTx, TxOutput};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
@@ -33,6 +34,7 @@ use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Error, Row};
 use uuid::Uuid;
 
+use crate::employee_phones::is_companion_card;
 use crate::employees::Employee;
 use crate::hub::TimeSource;
 use crate::{set_device_dev, AppState};
@@ -1153,17 +1155,27 @@ async fn lookup_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Json(body): Json<CardLookup>,
-) -> Result<Json<Employee>, StatusCode> {
+) -> Result<Response, StatusCode> {
     // 空かどうかは照合と同じ正規化形で見る (空白だけ・区切りだけも空)
     if normalize_card_id(&body.card_id).is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut pg = state.pg.lock().await;
-    lookup_employee(&mut pg, tenant_id, body.card_id)
+    let db_fail = |e| state.db_fail("card lookup", &e);
+    let found = lookup_employee(&mut pg, tenant_id, body.card_id.clone())
         .await
-        .map_err(|e| state.db_fail("card lookup", &e))?
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .map_err(db_fail)?;
+    if let Some(employee) = found {
+        return Ok(Json(employee).into_response());
+    }
+    if is_companion_card(&mut pg, tenant_id, &body.card_id)
+        .await
+        .map_err(db_fail)?
+    {
+        let body = Json(serde_json::json!({ "phone_card": true }));
+        return Ok((StatusCode::NOT_FOUND, body).into_response());
+    }
+    Err(StatusCode::NOT_FOUND)
 }
 
 async fn list_punches_handler(
