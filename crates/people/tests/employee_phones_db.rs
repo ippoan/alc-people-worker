@@ -295,13 +295,16 @@ async fn admin_only() {
     let one = format!("/api/employee-phones/{}", phone.id);
     let body = || Some(json!({ "employee_id": e }));
 
-    let not_admin: [&[(&str, &str)]; 6] = [
+    let not_admin: [&[(&str, &str)]; 9] = [
         &[],
         &[("X-User-Role", "member")],
         &[("X-User-Role", "Admin")],
         &[("X-User-Role", "device-kiosk")],
         &[("X-User-Role", "admin"), ("X-User-Role", "member")],
         &[("X-Device-Role", "admin")],
+        &[("X-Device-Role", "device-bp-station")],
+        &[("X-Device-Role", "device-kiosk"), ("X-Device-Role", "x")],
+        &[("X-Device-Role", "device-kiosk"), ("X-User-Role", "member")],
     ];
     for headers in not_admin {
         for (method, uri, body) in [
@@ -316,6 +319,16 @@ async fn admin_only() {
                 "{method} {headers:?}"
             );
         }
+    }
+    // キオスクの鍵に開くのは、登録のコードを出す口だけ
+    let kiosk: &[(&str, &str)] = &[("X-Device-Role", "device-kiosk")];
+    for (method, uri, body, status) in [
+        ("POST", CODES, body(), 200),
+        ("GET", list.as_str(), None, 403),
+        ("DELETE", one.as_str(), None, 403),
+    ] {
+        let got = call_with(&app, method, uri, Some(t), kiosk, body).await;
+        assert_eq!(got.status, status, "{method} {uri}");
     }
     // 会社が無ければ、管理者でも 401。検算も同じ
     assert_eq!(

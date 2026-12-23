@@ -2,7 +2,7 @@
 //!
 //! | 口 | 呼び手 |
 //! |---|---|
-//! | `POST /employee-phones/register-codes` | 管理者だけ ([`require_admin`])。QR に載せる 1 回限りのコード (10 分) |
+//! | `POST /employee-phones/register-codes` | 管理者か、キオスクの鍵 ([`require_admin_or_kiosk`])。携帯へ渡す 1 回限りのコード (10 分) |
 //! | `GET /employee-phones?employee_id=` | 管理者だけ。読み終えた (登録済みの) 携帯だけ |
 //! | `DELETE /employee-phones/{id}` | 管理者だけ。行そのものを消す (204、無ければ 404) |
 //! | `POST /employee-phones/claim` | **会社なし** ([`public_router`])。コードだけで会社が決まり、携帯の鍵を返す |
@@ -17,7 +17,7 @@ use alc_core_wasm::TenantId;
 use alc_worker_db::{PgClient, TxOutput};
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
@@ -377,20 +377,48 @@ async fn verify(
 /// `X-User-Role` がちょうど 1 つの `admin` のときだけ通す (無い・ほか・2 つ以上は 403)。
 /// auth-worker の画面用の proxy だけが、検証済みの JWT の役割を入れる (端末の鍵の要求には付かない)
 async fn require_admin(req: Request, next: Next) -> Result<Response, StatusCode> {
-    let mut roles = req.headers().get_all("X-User-Role").iter();
-    match (roles.next(), roles.next()) {
-        (Some(role), None) if role.as_bytes() == b"admin" => Ok(next.run(req).await),
-        _ => Err(StatusCode::FORBIDDEN),
+    if !is_admin(req.headers()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(req).await)
+}
+
+/// 管理者のほかに、キオスクの鍵も通す。キオスクは免許証と顔認証で本人を確かめてから呼ぶ
+/// (alc-app の `IcCardRegistration.vue`。IC カードの登録と同じ信頼の置き方)。
+/// `X-Device-Role` は auth-worker の端末用の proxy だけが、検証済みの鍵の役割を入れる
+async fn require_admin_or_kiosk(req: Request, next: Next) -> Result<Response, StatusCode> {
+    let headers = req.headers();
+    let kiosk = !headers.contains_key("X-User-Role")
+        && only_value(headers, "X-Device-Role") == Some(b"device-kiosk");
+    if !kiosk && !is_admin(headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(req).await)
+}
+
+fn is_admin(headers: &HeaderMap) -> bool {
+    only_value(headers, "X-User-Role") == Some(b"admin")
+}
+
+/// ちょうど 1 つだけ在るヘッダの値
+fn only_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a [u8]> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => Some(value.as_bytes()),
+        _ => None,
     }
 }
 
 /// 会社 (`X-Tenant-ID`) の要る口
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/employee-phones/register-codes", post(register_code))
         .route("/employee-phones", get(list))
         .route("/employee-phones/{id}", delete(remove))
         .route_layer(middleware::from_fn(require_admin))
+        .route(
+            "/employee-phones/register-codes",
+            post(register_code).route_layer(middleware::from_fn(require_admin_or_kiosk)),
+        )
         .route("/phone-tenko/verify", post(verify))
 }
 
