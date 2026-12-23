@@ -6,6 +6,7 @@
 //! - 携帯の見分けの印 = `HMAC(元, "phone-handle" + 会社 + 登録の行)` の先頭 8 バイト (要求をまたいで同じ。画面が同じ人の 2 台を見分ける)
 //! - 携帯の答えの署名 = `HMAC(携帯の鍵, "alc-phone-tenko-v1" + 値 + 状態 + 乱数)` の先頭 12 バイト
 //! - 本人の削除の署名 = `HMAC(携帯の鍵, "alc-phone-unregister-v1" + 会社 + 登録の行)` の全 32 バイト
+//! - サポートを受けるときの署名 = `HMAC(携帯の鍵, "alc-phone-support-v1" + 会社 + 登録の行 + 時刻)` の全 32 バイト (時刻は unix 秒の 10 進)
 //!
 //! UUID はどれも小文字・ハイフンつきの文字列、何分目かは 10 進の文字列。署名の比較は `hmac` の一定時間の比較だけを使う。
 //! 携帯のアプリ (ippoan/AlcoholChecker) と同じ作りで、片方だけ変えると黙って通らなくなる。
@@ -33,6 +34,9 @@ const VALUE_LEN: usize = 8;
 const ROOT_PURPOSE: &str = "alc-phone-tenko-root-v1";
 const ANSWER_PURPOSE: &[u8] = b"alc-phone-tenko-v1";
 const UNREGISTER_PURPOSE: &str = "alc-phone-unregister-v1";
+const SUPPORT_PURPOSE: &str = "alc-phone-support-v1";
+/// サポートの署名の時刻と、サーバーの時計のずれの上限 (秒)
+const SUPPORT_MAX_SKEW: u64 = 300;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -112,6 +116,12 @@ impl PhoneKey {
         let message = format!("{UNREGISTER_PURPOSE}{tenant_id}{phone_id}");
         keyed(&self.0, &message).verify_slice(mac).is_ok()
     }
+
+    /// サポートを受けるときの署名が合うか (全 32 バイト)
+    pub fn verify_support(&self, tenant_id: Uuid, phone_id: Uuid, at: i64, mac: &[u8]) -> bool {
+        let message = format!("{SUPPORT_PURPOSE}{tenant_id}{phone_id}{at}");
+        keyed(&self.0, &message).verify_slice(mac).is_ok()
+    }
 }
 
 /// 要求 1 件ぶんの、鍵の元といまの時刻 (worker が fetch ごとに作る。crate は時計も env も持たない)
@@ -129,6 +139,11 @@ impl PhoneTenko {
 
     fn minute(&self) -> i64 {
         self.now_ms / MINUTE_MS
+    }
+
+    /// サポートの署名の時刻 (unix 秒) が、いまに近いか
+    pub fn is_recent(&self, at: i64) -> bool {
+        (self.now_ms / 1000).abs_diff(at) <= SUPPORT_MAX_SKEW
     }
 }
 
@@ -221,6 +236,7 @@ pub const SECRET_PATHS: &[&str] = &[
     "/api/employee-phones/register-codes",
     "/api/employee-phones/claim",
     "/api/employee-phones/unregister",
+    "/api/employee-phones/support",
 ];
 
 /// 値の口だけの router。**DB につながない**ので、worker は接続の前にここへ分ける ([`VALUES_PATH`])
@@ -256,6 +272,13 @@ mod tests {
             from_hex::<32>("48e4e7d6a0e66de279902dc829b345768f85bf0360546a4329448dda6aba60da")
                 .unwrap();
         assert!(key().verify_unregister(TENANT, PHONE, &mac));
+        let support =
+            from_hex::<32>("31f90f622feddbba2ded87e9a0037831c4e1cb83ea3b9881bd4d9838842e54da")
+                .unwrap();
+        assert!(key().verify_support(TENANT, PHONE, 1_800_000_000, &support));
+        assert!(!key().verify_support(TENANT, PHONE, 1_800_000_001, &support));
+        assert!(!key().verify_support(PHONE, TENANT, 1_800_000_000, &support));
+        assert!(!key().verify_support(TENANT, PHONE, 1_800_000_000, &support[..12]));
         // 長さの違う署名・入れ替えた id は通らない
         assert!(!key().verify_unregister(TENANT, PHONE, &mac[..12]));
         assert!(!key().verify_unregister(PHONE, TENANT, &mac));

@@ -38,6 +38,6 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
 - role は見ない (rust も `X-Tenant-ID` だけ)。**例外は携帯の登録の管理者の 3 本 (`employee_phones::require_admin`、`X-User-Role: admin` だけ)。**端末の鍵で社員を作れるのは点検用の 1 人 (`POST /employees/inspection`、社員番号・名前は固定) だけ。この口に body を受けさせない。
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ。名前付き prepared statement 禁止。Row を tx の外へ出さない。
   WHERE に tenant_id も明示する。SQL の意味は rust の repo と同じにする。`dry_run` は SAVEPOINT へ戻して書かない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 20・timecard_db 11・employees_db 11・hub_db 10・employee_phones_db 8) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 20・timecard_db 11・employees_db 11・hub_db 10・employee_phones_db 9) はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-records-worker と同じ rev)。
