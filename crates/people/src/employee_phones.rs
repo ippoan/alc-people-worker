@@ -7,6 +7,7 @@
 //! | `DELETE /employee-phones/{id}` | 管理者だけ。行そのものを消す (204、無ければ 404) |
 //! | `POST /employee-phones/claim` | **会社なし** ([`public_router`])。コードだけで会社が決まり、携帯の鍵を返す |
 //! | `POST /employee-phones/unregister` | **会社なし**。携帯の鍵の署名を確かめた後だけ消す (行がもう無くても 204) |
+//! | `POST /employee-phones/support` | **会社なし**。携帯の鍵の署名が合い、登録済みで持ち主が在籍なら 204。auth-worker がサポートの鍵を出す前に聞く (外の proxy の表には載せない) |
 //! | `POST /phone-tenko/verify` | 点呼端末。通った答えだけに社員を返す。落ちた答えは件数も理由も返さない |
 //!
 //! - 検算は毎回 DB から読む。携帯の一覧も導いた鍵も要求をまたいで持たない (削除の直後から名前が返らない)
@@ -38,7 +39,7 @@ use crate::AppState;
 pub const MAX_ANSWERS: usize = 100;
 /// 機種名の長さの上限 (文字。DB の CHECK と同じ)
 const MAX_LABEL_LEN: usize = 64;
-/// 会社なしの 2 本の本文の上限 (バイト)
+/// 会社なしの口の本文の上限 (バイト)
 const PUBLIC_BODY_LIMIT: usize = 4096;
 
 pub mod sql {
@@ -71,6 +72,14 @@ pub mod sql {
          WHERE p.tenant_id = $1 AND p.registered_at IS NOT NULL AND ",
         IN_SERVICE,
         " ORDER BY p.id"
+    );
+
+    /// 登録済みで、持ち主が在籍の携帯か (違えば 0 行)
+    pub const ACTIVE_PHONE: &str = const_format::concatcp!(
+        "SELECT p.id FROM alc_api.employee_phones p \
+         JOIN alc_api.employees e ON e.tenant_id = p.tenant_id AND e.id = p.employee_id \
+         WHERE p.tenant_id = $1 AND p.id = $2 AND p.registered_at IS NOT NULL AND ",
+        IN_SERVICE
     );
 }
 
@@ -109,6 +118,15 @@ struct Claimed {
 struct Unregister {
     tenant_id: Uuid,
     phone_id: Uuid,
+    mac: String,
+}
+
+#[derive(Deserialize)]
+struct Support {
+    tenant_id: Uuid,
+    phone_id: Uuid,
+    /// 署名した時刻 (unix 秒)
+    at: i64,
     mac: String,
 }
 
@@ -199,6 +217,20 @@ async fn delete_phone(pg: &mut PgClient, tenant_id: Uuid, id: Uuid) -> Result<bo
         Box::pin(async move {
             let params = [(&tenant_id as _, Type::UUID), (&id as _, Type::UUID)];
             Ok(tx.execute_typed(sql::DELETE, &params).await? > 0)
+        })
+    })
+    .await
+}
+
+/// 登録済みで、持ち主が在籍の携帯か
+async fn is_active(pg: &mut PgClient, tenant_id: Uuid, id: Uuid) -> Result<bool, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let params = [(&tenant_id as _, Type::UUID), (&id as _, Type::UUID)];
+            Ok(tx
+                .query_typed_opt(sql::ACTIVE_PHONE, &params)
+                .await?
+                .is_some())
         })
     })
     .await
@@ -346,6 +378,32 @@ async fn unregister(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn support(
+    State(state): State<AppState>,
+    body: Result<Json<Support>, JsonRejection>,
+) -> Result<StatusCode, StatusCode> {
+    let secret = state.phone.secret()?;
+    let Json(body) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mac = STANDARD
+        .decode(&body.mac)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (tenant_id, phone_id) = (body.tenant_id, body.phone_id);
+    // 署名が通るまで DB に触れない
+    if !state.phone.is_recent(body.at)
+        || !secret
+            .phone_key(tenant_id, phone_id)
+            .verify_support(tenant_id, phone_id, body.at, &mac)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut pg = state.pg.lock().await;
+    is_active(&mut pg, tenant_id, phone_id)
+        .await
+        .map_err(|e| state.db_fail("phone support", &e))?
+        .then_some(StatusCode::NO_CONTENT)
+        .ok_or(StatusCode::FORBIDDEN)
+}
+
 async fn verify(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -422,11 +480,12 @@ pub fn router() -> Router<AppState> {
         .route("/phone-tenko/verify", post(verify))
 }
 
-/// 会社なしの口。**この 2 本だけ** (コードか携帯の鍵の署名で会社が決まる。`X-Tenant-ID` は在っても見ない)
+/// 会社なしの口。**この 3 本だけ** (コードか携帯の鍵の署名で会社が決まる。`X-Tenant-ID` は在っても見ない)
 pub fn public_router() -> Router<AppState> {
     Router::new()
         .route("/employee-phones/claim", post(claim))
         .route("/employee-phones/unregister", post(unregister))
+        .route("/employee-phones/support", post(support))
         .route_layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
 }
 

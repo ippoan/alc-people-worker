@@ -78,6 +78,20 @@ impl Phone {
     }
 }
 
+const SUPPORT: &str = "/api/employee-phones/support";
+
+/// `ago` 秒前に署名した、サポートを受ける携帯の証明
+fn support_body(phone: &Phone, ago: i64) -> Value {
+    let at = NOW_MS / 1000 - ago;
+    let message = format!("alc-phone-support-v1{}{}{at}", phone.tenant, phone.id);
+    let mac = STANDARD.encode(hmac(&phone.key, &[message.as_bytes()]));
+    json!({ "tenant_id": phone.tenant, "phone_id": phone.id, "at": at, "mac": mac })
+}
+
+async fn support(app: &App, body: Value) -> u16 {
+    call(app, "POST", SUPPORT, None, Some(body)).await.status
+}
+
 async fn code(app: &App, t: Uuid, e: Uuid) -> String {
     let got = call_with(
         app,
@@ -425,6 +439,51 @@ async fn retired_and_deleted_employees_are_out() {
 }
 
 #[tokio::test]
+async fn support_needs_a_live_registration() {
+    let app = app().await;
+    let (t, other) = (tenant().await, tenant().await);
+    let e = employee(t, "辛 八郎").await;
+    let phone = register(&app, t, e, "P").await;
+    assert_eq!(support(&app, support_body(&phone, 0)).await, 204);
+    assert_eq!(support(&app, support_body(&phone, 200)).await, 204);
+    // 古い・先すぎる時刻の署名は使い回せない
+    assert_eq!(support(&app, support_body(&phone, 400)).await, 403);
+    assert_eq!(support(&app, support_body(&phone, -400)).await, 403);
+
+    let with = |k: &str, v: Value| {
+        let mut body = support_body(&phone, 0);
+        body[k] = v;
+        body
+    };
+    let stranger = register(&app, t, e, "Q").await;
+    for (body, status) in [
+        (with("phone_id", json!(stranger.id)), 403),
+        (with("tenant_id", json!(other)), 403),
+        (with("mac", json!("")), 403),
+        (with("mac", json!("*")), 400),
+        (with("at", json!("x")), 400),
+        (json!({}), 400),
+    ] {
+        assert_eq!(support(&app, body).await, status);
+    }
+
+    // 退職した人の携帯・登録を消した携帯は、鍵が残っていても通らない
+    let retire = |days: i32| async move {
+        exec(
+            "UPDATE alc_api.employees SET retire_date = (now() AT TIME ZONE 'Asia/Tokyo')::date + $2::int WHERE id = $1",
+            &[&e, &days],
+        )
+        .await
+    };
+    retire(-1).await;
+    assert_eq!(support(&app, support_body(&phone, 0)).await, 403);
+    retire(1).await;
+    assert_eq!(support(&app, support_body(&phone, 0)).await, 204);
+    assert_eq!(unregister(&app, phone.unregister_body()).await, 204);
+    assert_eq!(support(&app, support_body(&phone, 0)).await, 403);
+}
+
+#[tokio::test]
 async fn removal_takes_effect_at_once() {
     let app = app().await;
     let (t, other) = (tenant().await, tenant().await);
@@ -518,6 +577,7 @@ async fn no_secret_is_503() {
         assert_eq!(issue.status, 503);
         assert_eq!(claim(&app, &unread, "Q").await.status, 503);
         assert_eq!(unregister(&app, phone.unregister_body()).await, 503);
+        assert_eq!(support(&app, support_body(&phone, 0)).await, 503);
         let body = json!({ "answers": [phone.answer(0)] });
         assert_eq!(
             call(&app, "POST", VERIFY, Some(t), Some(body)).await.status,
@@ -559,6 +619,7 @@ async fn db_failures_are_fixed_words() {
             Some(phone.unregister_body()),
             "unregister",
         ),
+        ("POST", SUPPORT, Some(support_body(&phone, 0)), "support"),
         (
             "POST",
             VERIFY,
@@ -573,12 +634,13 @@ async fn db_failures_are_fixed_words() {
         assert!(app.logs()[0].starts_with(&format!("people: phone {stage} failed: db (")));
         assert_logs_clean(&app, &secrets);
     }
-    // 読むだけのロールでは書けない (一覧と検算は通る)
+    // 読むだけのロールでは書けない (一覧・検算・サポートの確認は通る)
     for (method, uri, body, stage) in &cases {
         let app = build(client_as(READ_ONLY_ROLE).await);
         let got = call_with(&app, method, uri, Some(t), ADMIN, body.clone()).await;
-        let reads = ["list", "verify"].contains(stage);
-        assert_eq!(got.status, if reads { 200 } else { 500 }, "{stage}");
+        let reads = ["list", "verify", "support"].contains(stage);
+        let read_ok = if *stage == "support" { 204 } else { 200 };
+        assert_eq!(got.status, if reads { read_ok } else { 500 }, "{stage}");
         assert_logs_clean(&app, &secrets);
     }
 }

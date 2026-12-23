@@ -8,7 +8,7 @@
 //! - [`hub`] — 端末の測定・打刻の取り込み (`POST /hub/measurements`。打刻はカードを社員に解決して凍結する) と一覧 (W6a)
 //! - [`employee_phones`] — 携帯で点呼の登録と検算 (値・鍵・署名の作りは [`phone_tenko`]。Refs ippoan/alc-app#1237)
 //!
-//! 会社なしの 2 本 ([`employee_phones::public_router`]) を除く全部の口が `X-Tenant-ID` を要る (auth-worker が付ける。無い・UUID でない → 401。`alc_core_wasm::require_tenant_header`)。
+//! 会社なしの 3 本 ([`employee_phones::public_router`]) を除く全部の口が `X-Tenant-ID` を要る (auth-worker が付ける。無い・UUID でない → 401。`alc_core_wasm::require_tenant_header`)。
 //! rust と同じく role は見ない (例外は携帯の登録の管理者の 3 本だけ)。dev端末の要求 (`X-Device-Dev: 1`) では打刻の一覧と測定の取り込み・一覧で `app.device_dev` を立てる
 //! (`hub_measurements`・`measurements`・`tenko_sessions` の RLS が dev の行と本番の行を分ける)。
 //! DB は `PgClient::tenant_tx` + `query_typed` 系だけ (名前付き prepared statement は使わない)。WHERE に tenant_id も書く
