@@ -4,7 +4,8 @@
 //! - 点呼端末が電波で出す値 = `HMAC(元, "beacon" + 会社 + 何分目か)` の先頭 8 バイト ([`GET /phone-tenko/values`](values_router))
 //! - 携帯の鍵 = `HMAC(元, "phone-key" + 会社 + 登録の行)`。**どこにも保存しない** (要求ごとに導いて捨てる)
 //! - 携帯の見分けの印 = `HMAC(元, "phone-handle" + 会社 + 登録の行)` の先頭 8 バイト (要求をまたいで同じ。画面が同じ人の 2 台を見分ける)
-//! - 携帯の答えの署名 = `HMAC(携帯の鍵, "alc-phone-tenko-v1" + 値 + 状態 + 乱数)` の先頭 12 バイト
+//! - 携帯の答え = 値・暗号化した状態 1 バイト・乱数・署名 12 バイト。`S = HMAC(携帯の鍵, "alc-phone-tenko-v2" + 値 + 乱数)`、
+//!   届く状態 `C = 状態 XOR HMAC(S, "status")[0]`、署名 = `HMAC(S, "mac" + C)` の先頭 12 バイト
 //! - 本人の削除の署名 = `HMAC(携帯の鍵, "alc-phone-unregister-v1" + 会社 + 登録の行)` の全 32 バイト
 //! - サポートを受けるときの署名 = `HMAC(携帯の鍵, "alc-phone-support-v1" + 会社 + 登録の行 + 時刻)` の全 32 バイト (時刻は unix 秒の 10 進)
 //! - アプリの状態を知らせるときの署名 = 上と同じ形で、用途が `"alc-phone-status-v1"`
@@ -33,7 +34,7 @@ const VALUES_COUNT: i64 = 5;
 const ACCEPTED_COUNT: i64 = 3;
 const VALUE_LEN: usize = 8;
 const ROOT_PURPOSE: &str = "alc-phone-tenko-root-v1";
-const ANSWER_PURPOSE: &[u8] = b"alc-phone-tenko-v1";
+const ANSWER_PURPOSE: &str = "alc-phone-tenko-v2";
 const UNREGISTER_PURPOSE: &str = "alc-phone-unregister-v1";
 const SUPPORT_PURPOSE: &str = "alc-phone-support-v1";
 const STATUS_PURPOSE: &str = "alc-phone-status-v1";
@@ -106,11 +107,8 @@ impl Secret {
 pub struct PhoneKey(pub [u8; 32]);
 
 impl PhoneKey {
-    /// 答えの署名の計算の元。携帯 1 台に答えを何件も当てるので、鍵を入れた所までを使い回す
-    fn answers(&self) -> HmacSha256 {
-        let mut mac = keyed(&self.0, "");
-        mac.update(ANSWER_PURPOSE);
-        mac
+    fn answers(&self) -> AnswerKey {
+        AnswerKey(keyed(&self.0, ANSWER_PURPOSE))
     }
 
     /// 本人の削除の署名が合うか (全 32 バイト)
@@ -132,6 +130,32 @@ impl PhoneKey {
     fn verify_at(&self, purpose: &str, tenant: Uuid, phone: Uuid, at: i64, mac: &[u8]) -> bool {
         let message = format!("{purpose}{tenant}{phone}{at}");
         keyed(&self.0, &message).verify_slice(mac).is_ok()
+    }
+}
+
+/// 答えの署名の計算の元。携帯 1 台に答えを何件も当てるので、鍵と用途を入れた所までを使い回す
+struct AnswerKey(HmacSha256);
+
+/// 16 進を読んだ後の答え
+struct RawAnswer {
+    value: [u8; VALUE_LEN],
+    /// 届いたままの状態 (暗号化されている)
+    status: u8,
+    nonce: [u8; 4],
+    mac: [u8; 12],
+}
+
+impl AnswerKey {
+    /// 署名が合えば、開いた後の状態
+    fn open(&self, a: &RawAnswer) -> Option<u8> {
+        let mut m = self.0.clone();
+        m.update(&a.value);
+        m.update(&a.nonce);
+        let once = m.finalize().into_bytes();
+        let mut m = keyed(&once, "mac");
+        m.update(&[a.status]);
+        m.verify_truncated_left(&a.mac).ok()?;
+        Some(a.status ^ keyed(&once, "status").finalize().into_bytes()[0])
     }
 }
 
@@ -162,46 +186,46 @@ impl PhoneTenko {
 #[derive(Debug, Deserialize)]
 pub struct Answer {
     pub value: String,
+    /// 届いたままの状態 (暗号化されている)
     pub status: u8,
     pub nonce: String,
     pub mac: String,
 }
 
-/// 答えに携帯を当てる。返すのは (答えの番号, 携帯の番号)。通らなかった答えは黙って落とす
-/// (16 進の形が違う・値が古い・署名がどの携帯とも合わない)
+/// 答えに携帯を当てる。返すのは (答えの番号, 携帯の番号, 開いた後の状態)。
+/// 通らなかった答えは黙って落とす (16 進の形が違う・値が古い・署名がどの携帯とも合わない)
 pub fn match_answers(
     phone: &PhoneTenko,
     secret: &Secret,
     tenant_id: Uuid,
     answers: &[Answer],
     phone_ids: &[Uuid],
-) -> Vec<(usize, usize)> {
+) -> Vec<(usize, usize, u8)> {
     let accepted: Vec<HmacSha256> = (0..ACCEPTED_COUNT)
         .map(|ago| secret.beacon(tenant_id, phone.minute() - ago))
         .collect();
-    let keys: Vec<HmacSha256> = phone_ids
+    let keys: Vec<AnswerKey> = phone_ids
         .iter()
         .map(|id| secret.phone_key(tenant_id, *id).answers())
         .collect();
-    let one = |a: &Answer| -> Option<usize> {
-        let value = from_hex::<VALUE_LEN>(&a.value)?;
-        let nonce = from_hex::<4>(&a.nonce)?;
-        let mac = from_hex::<12>(&a.mac)?;
+    let one = |a: &Answer| -> Option<(usize, u8)> {
+        let raw = RawAnswer {
+            value: from_hex(&a.value)?,
+            status: a.status,
+            nonce: from_hex(&a.nonce)?,
+            mac: from_hex(&a.mac)?,
+        };
         accepted
             .iter()
-            .find(|m| (*m).clone().verify_truncated_left(&value).is_ok())?;
-        keys.iter().position(|key| {
-            let mut m = key.clone();
-            m.update(&value);
-            m.update(&[a.status]);
-            m.update(&nonce);
-            m.verify_truncated_left(&mac).is_ok()
-        })
+            .find(|m| (*m).clone().verify_truncated_left(&raw.value).is_ok())?;
+        keys.iter()
+            .enumerate()
+            .find_map(|(phone, key)| Some((phone, key.open(&raw)?)))
     };
     answers
         .iter()
         .enumerate()
-        .filter_map(|(i, a)| Some((i, one(a)?)))
+        .filter_map(|(i, a)| one(a).map(|(phone, status)| (i, phone, status)))
         .collect()
 }
 
@@ -272,14 +296,22 @@ mod tests {
     /// 携帯のアプリと突き合わせる例 (別の実装 = python の hmac で計算した値)
     #[test]
     fn signatures_match_the_phone_app() {
-        let mut m = key().answers();
-        m.update(&from_hex::<8>("0011223344556677").unwrap());
-        m.update(&[0x5a]);
-        m.update(&from_hex::<4>("01020304").unwrap());
-        assert_eq!(
-            to_hex(&m.finalize().into_bytes()[..12]),
-            "1a664f74fa377b48d065d762"
-        );
+        let raw = |status, mac| RawAnswer {
+            value: from_hex("0011223344556677").unwrap(),
+            status,
+            nonce: from_hex("01020304").unwrap(),
+            mac: from_hex(mac).unwrap(),
+        };
+        let mac = "735ad0bc00e602a5237cc45c";
+        let answers = key().answers();
+        assert_eq!(answers.open(&raw(0xaa, mac)), Some(0x5a));
+        // 届いた状態が 1 ビットでも違う・別の携帯の鍵では通らない
+        for bit in 0..8 {
+            assert_eq!(answers.open(&raw(0xaa ^ (1 << bit), mac)), None);
+        }
+        assert_eq!(PhoneKey([0; 32]).answers().open(&raw(0xaa, mac)), None);
+        // 状態が平文の古い形 (alc-phone-tenko-v1) の署名は受けない
+        assert_eq!(answers.open(&raw(0x5a, "1a664f74fa377b48d065d762")), None);
         let mac =
             from_hex::<32>("48e4e7d6a0e66de279902dc829b345768f85bf0360546a4329448dda6aba60da")
                 .unwrap();

@@ -49,6 +49,9 @@ fn beacon(tenant: Uuid, ago: i64) -> Vec<u8> {
     derived(format!("beacon{tenant}{}", NOW_MS / 60_000 - ago))
 }
 
+/// 携帯の状態 (画面オン・電池 85 %)
+const PHONE_STATUS: u8 = 0xd5;
+
 /// 登録を終えた携帯
 struct Phone {
     tenant: Uuid,
@@ -57,15 +60,25 @@ struct Phone {
 }
 
 impl Phone {
-    /// `ago` 分前の値への答え
+    /// `ago` 分前の値への答え (状態は暗号化して送る)
     fn answer(&self, ago: i64) -> Value {
         let value = beacon(self.tenant, ago);
-        let (status, nonce) = (0xd5u8, [1, 2, 3, 4]);
+        let nonce = [1, 2, 3, 4];
+        let once = hmac(&self.key, &[b"alc-phone-tenko-v2", &value, &nonce]);
+        let sealed = PHONE_STATUS ^ hmac(&once, &[b"status"])[0];
+        let mac = hmac(&once, &[b"mac", &[sealed]]);
+        json!({ "value": hex(&value), "status": sealed, "nonce": hex(&nonce), "mac": hex(&mac[..12]) })
+    }
+
+    /// 状態が平文の古い形の答え (受けない)
+    fn plain_answer(&self) -> Value {
+        let value = beacon(self.tenant, 0);
+        let nonce = [1, 2, 3, 4];
         let mac = hmac(
             &self.key,
-            &[b"alc-phone-tenko-v1", &value, &[status], &nonce],
+            &[b"alc-phone-tenko-v1", &value, &[PHONE_STATUS], &nonce],
         );
-        json!({ "value": hex(&value), "status": status, "nonce": hex(&nonce), "mac": hex(&mac[..12]) })
+        json!({ "value": hex(&value), "status": PHONE_STATUS, "nonce": hex(&nonce), "mac": hex(&mac[..12]) })
     }
 
     fn unregister_mac(&self) -> String {
@@ -218,7 +231,7 @@ async fn register_list_and_verify() {
 
     // いまの分と前の 2 つの値だけ。通った答えの番号だけが返る (落ちた分は何も返さない)
     let mut wrong_status = second.answer(0);
-    wrong_status["status"] = json!(1);
+    wrong_status["status"] = json!(wrong_status["status"].as_u64().unwrap() ^ 1);
     let mut wrong_mac = second.answer(0);
     wrong_mac["mac"] = json!("0".repeat(24));
     let mut wrong_nonce = second.answer(0);
@@ -227,6 +240,11 @@ async fn register_list_and_verify() {
     short_mac["mac"] = json!("00");
     let mut upper_value = second.answer(0);
     upper_value["value"] = json!("G".repeat(16));
+    let stranger = Phone {
+        tenant: t,
+        id: second.id,
+        key: vec![0; 32],
+    };
     let answers = [
         second.answer(3),
         second.answer(2),
@@ -239,10 +257,12 @@ async fn register_list_and_verify() {
         second.answer(-1),
         second.answer(0),
         first.answer(0),
+        second.plain_answer(),
+        stranger.answer(0),
     ];
     let handle = |p: &Phone| hex(&derived(format!("phone-handle{t}{}", p.id)));
     // 同じ人の 2 台は handle だけが違う。携帯の ID と鍵は入らない (完全一致)
-    let hit = |i: usize, p: &Phone| json!({ "index": i, "employee_id": e, "name": "甲 太郎", "nfc_id": "2023040120280331", "handle": handle(p) });
+    let hit = |i: usize, p: &Phone| json!({ "index": i, "employee_id": e, "name": "甲 太郎", "nfc_id": "2023040120280331", "handle": handle(p), "status": PHONE_STATUS });
     assert_ne!(handle(&first), handle(&second));
     // 別の要求でも同じ
     for _ in 0..2 {
@@ -625,10 +645,12 @@ async fn removal_takes_effect_at_once() {
         body[k] = v;
         body
     };
-    let radio = hmac(
+    let once = hmac(
         &a.key,
-        &[b"alc-phone-tenko-v1", &beacon(t, 0), &[0xd5], &[1, 2, 3, 4]],
+        &[b"alc-phone-tenko-v2", &beacon(t, 0), &[1, 2, 3, 4]],
     );
+    let sealed = a.answer(0)["status"].as_u64().unwrap() as u8;
+    let radio = hmac(&once, &[b"mac", &[sealed]]);
     for (body, status) in [
         (with("phone_id", json!(b.id)), 403),
         (with("tenant_id", json!(other)), 403),

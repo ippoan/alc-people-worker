@@ -10,7 +10,7 @@
 //! | `POST /employee-phones/unregister` | **会社なし**。携帯の鍵の署名を確かめた後だけ消す (行がもう無くても 204) |
 //! | `POST /employee-phones/support` | **会社なし**。携帯の鍵の署名が合い、登録済みで持ち主が在籍なら 200 と持ち主の名前。auth-worker がサポートの鍵を出す前に聞く (外の proxy の表には載せない) |
 //! | `POST /employee-phones/status` | **会社なし**。携帯の鍵の署名が合い、登録済みで持ち主が在籍なら、アプリの状態 ([`AppStatus`]) を上書きして 204 (外の proxy の表には載せない) |
-//! | `POST /phone-tenko/verify` | 点呼端末。通った答えだけに社員を返す。落ちた答えは件数も理由も返さない。`card_id` を添えたら、通った携帯の中のカード (交通系 IC) として覚える |
+//! | `POST /phone-tenko/verify` | 点呼端末。通った答えだけに社員と、開いた後の状態 (`status`) を返す。落ちた答えは件数も理由も返さない。`card_id` を添えたら、通った携帯の中のカード (交通系 IC) として覚える |
 //!
 //! - 検算は毎回 DB から読む。携帯の一覧も導いた鍵も要求をまたいで持たない (削除の直後から名前が返らない)
 //! - 鍵の元 (共通の秘密から導く。[`crate::phone_tenko::Secret`]) が無ければ 503。claim はコードを使い切る前に確かめる
@@ -223,6 +223,8 @@ struct Verified {
     name: String,
     nfc_id: Option<String>,
     handle: String,
+    /// 開いた後の状態 (bit7 = 画面オン、bit0〜6 = 電池 %)
+    status: u8,
 }
 
 #[derive(Serialize)]
@@ -637,19 +639,20 @@ async fn verify(
     let card_id = card_id
         .map(|c| normalize_card_id(&c))
         .filter(|c| !c.is_empty());
-    if let ([(_, phone)], Some(card_id)) = (matched.as_slice(), card_id) {
+    if let ([(_, phone, _)], Some(card_id)) = (matched.as_slice(), card_id) {
         remember_card(&mut pg, tenant_id, ids[*phone], card_id)
             .await
             .map_err(|e| state.db_fail("phone card", &e))?;
     }
     let results = matched
         .into_iter()
-        .map(|(index, phone)| Verified {
+        .map(|(index, phone, status)| Verified {
             index,
             employee_id: phones[phone].employee_id,
             name: phones[phone].name.clone(),
             nfc_id: phones[phone].nfc_id.clone(),
             handle: secret.handle(tenant_id, phones[phone].id),
+            status,
         })
         .collect();
     Ok(Json(VerifyResults { results }))
