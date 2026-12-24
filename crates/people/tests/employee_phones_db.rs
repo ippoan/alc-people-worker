@@ -444,8 +444,10 @@ async fn support_needs_a_live_registration() {
     let (t, other) = (tenant().await, tenant().await);
     let e = employee(t, "辛 八郎").await;
     let phone = register(&app, t, e, "P").await;
-    assert_eq!(support(&app, support_body(&phone, 0)).await, 204);
-    assert_eq!(support(&app, support_body(&phone, 200)).await, 204);
+    assert_eq!(support(&app, support_body(&phone, 0)).await, 200);
+    assert_eq!(support(&app, support_body(&phone, 200)).await, 200);
+    let got = call(&app, "POST", SUPPORT, None, Some(support_body(&phone, 0))).await;
+    assert_eq!(got.json(), json!({ "name": "辛 八郎" }));
     // 古い・先すぎる時刻の署名は使い回せない
     assert_eq!(support(&app, support_body(&phone, 400)).await, 403);
     assert_eq!(support(&app, support_body(&phone, -400)).await, 403);
@@ -478,7 +480,7 @@ async fn support_needs_a_live_registration() {
     retire(-1).await;
     assert_eq!(support(&app, support_body(&phone, 0)).await, 403);
     retire(1).await;
-    assert_eq!(support(&app, support_body(&phone, 0)).await, 204);
+    assert_eq!(support(&app, support_body(&phone, 0)).await, 200);
     assert_eq!(unregister(&app, phone.unregister_body()).await, 204);
     assert_eq!(support(&app, support_body(&phone, 0)).await, 403);
 }
@@ -736,8 +738,7 @@ async fn db_failures_are_fixed_words() {
         let app = build(client_as(READ_ONLY_ROLE).await);
         let got = call_with(&app, method, uri, Some(t), ADMIN, body.clone()).await;
         let reads = ["list", "verify", "support"].contains(stage);
-        let read_ok = if *stage == "support" { 204 } else { 200 };
-        assert_eq!(got.status, if reads { read_ok } else { 500 }, "{stage}");
+        assert_eq!(got.status, if reads { 200 } else { 500 }, "{stage}");
         assert_logs_clean(&app, &secrets);
     }
     // カードを覚えるときだけ、検算の口も書く

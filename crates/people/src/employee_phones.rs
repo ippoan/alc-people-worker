@@ -7,7 +7,7 @@
 //! | `DELETE /employee-phones/{id}` | 管理者だけ。行そのものを消す (204、無ければ 404) |
 //! | `POST /employee-phones/claim` | **会社なし** ([`public_router`])。コードだけで会社が決まり、携帯の鍵を返す |
 //! | `POST /employee-phones/unregister` | **会社なし**。携帯の鍵の署名を確かめた後だけ消す (行がもう無くても 204) |
-//! | `POST /employee-phones/support` | **会社なし**。携帯の鍵の署名が合い、登録済みで持ち主が在籍なら 204。auth-worker がサポートの鍵を出す前に聞く (外の proxy の表には載せない) |
+//! | `POST /employee-phones/support` | **会社なし**。携帯の鍵の署名が合い、登録済みで持ち主が在籍なら 200 と持ち主の名前。auth-worker がサポートの鍵を出す前に聞く (外の proxy の表には載せない) |
 //! | `POST /phone-tenko/verify` | 点呼端末。通った答えだけに社員を返す。落ちた答えは件数も理由も返さない。`card_id` を添えたら、通った携帯の中のカード (交通系 IC) として覚える |
 //!
 //! - 検算は毎回 DB から読む。携帯の一覧も導いた鍵も要求をまたいで持たない (削除の直後から名前が返らない)
@@ -77,9 +77,9 @@ pub mod sql {
         " ORDER BY p.id"
     );
 
-    /// 登録済みで、持ち主が在籍の携帯か (違えば 0 行)
+    /// 登録済みで、持ち主が在籍の携帯の、持ち主の名前 (違えば 0 行)
     pub const ACTIVE_PHONE: &str = const_format::concatcp!(
-        "SELECT p.id FROM alc_api.employee_phones p \
+        "SELECT e.name FROM alc_api.employee_phones p \
          JOIN alc_api.employees e ON e.tenant_id = p.tenant_id AND e.id = p.employee_id \
          WHERE p.tenant_id = $1 AND p.id = $2 AND p.registered_at IS NOT NULL AND ",
         IN_SERVICE
@@ -126,6 +126,12 @@ struct Phone {
 struct Claim {
     code: String,
     label: String,
+}
+
+/// 携帯の持ち主
+#[derive(Serialize)]
+struct Owner {
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -245,18 +251,18 @@ async fn delete_phone(pg: &mut PgClient, tenant_id: Uuid, id: Uuid) -> Result<bo
     .await
 }
 
-/// 登録済みで、持ち主が在籍の携帯か
-async fn is_active(pg: &mut PgClient, tenant_id: Uuid, id: Uuid) -> Result<bool, Error> {
-    pg.tenant_tx(tenant_id, move |tx| {
-        Box::pin(async move {
-            let params = [(&tenant_id as _, Type::UUID), (&id as _, Type::UUID)];
-            Ok(tx
-                .query_typed_opt(sql::ACTIVE_PHONE, &params)
-                .await?
-                .is_some())
+/// 登録済みで、持ち主が在籍の携帯の、持ち主の名前
+async fn owner_name(pg: &mut PgClient, tenant_id: Uuid, id: Uuid) -> Result<Option<String>, Error> {
+    let out = pg
+        .tenant_tx(tenant_id, move |tx| {
+            Box::pin(async move {
+                let params = [(&tenant_id as _, Type::UUID), (&id as _, Type::UUID)];
+                let row = tx.query_typed_opt(sql::ACTIVE_PHONE, &params).await?;
+                Ok(Out(row.map(|r| r.get(0))))
+            })
         })
-    })
-    .await
+        .await?;
+    Ok(out.0)
 }
 
 /// 会社はコードから決まるので、transaction の tenant は nil (どの会社の行も RLS で見えない)
@@ -450,7 +456,7 @@ async fn unregister(
 async fn support(
     State(state): State<AppState>,
     body: Result<Json<Support>, JsonRejection>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<Json<Owner>, StatusCode> {
     let secret = state.phone.secret()?;
     let Json(body) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
     let mac = STANDARD
@@ -466,10 +472,10 @@ async fn support(
         return Err(StatusCode::FORBIDDEN);
     }
     let mut pg = state.pg.lock().await;
-    is_active(&mut pg, tenant_id, phone_id)
+    owner_name(&mut pg, tenant_id, phone_id)
         .await
         .map_err(|e| state.db_fail("phone support", &e))?
-        .then_some(StatusCode::NO_CONTENT)
+        .map(|name| Json(Owner { name }))
         .ok_or(StatusCode::FORBIDDEN)
 }
 
