@@ -88,6 +88,19 @@ fn support_body(phone: &Phone, ago: i64) -> Value {
     json!({ "tenant_id": phone.tenant, "phone_id": phone.id, "at": at, "mac": mac })
 }
 
+const STATUS: &str = "/api/employee-phones/status";
+
+fn status_body(phone: &Phone, status: Value) -> Value {
+    let at = NOW_MS / 1000;
+    let message = format!("alc-phone-status-v1{}{}{at}", phone.tenant, phone.id);
+    let mac = STANDARD.encode(hmac(&phone.key, &[message.as_bytes()]));
+    json!({ "tenant_id": phone.tenant, "phone_id": phone.id, "at": at, "mac": mac, "status": status })
+}
+
+fn app_status(can_control: bool) -> Value {
+    json!({ "app": "0.1.31", "android": "11", "can_control": can_control, "notifications": true, "nfc": true, "nearby": null })
+}
+
 async fn support(app: &App, body: Value) -> u16 {
     call(app, "POST", SUPPORT, None, Some(body)).await.status
 }
@@ -439,6 +452,59 @@ async fn retired_and_deleted_employees_are_out() {
 }
 
 #[tokio::test]
+async fn status_is_saved_for_a_live_registration() {
+    let app = app().await;
+    let t = tenant().await;
+    let e = employee(t, "壬 九郎").await;
+    let phone = register(&app, t, e, "P").await;
+    let list_uri = format!("/api/employee-phones?employee_id={e}");
+    let first = || async {
+        let got = call_with(&app, "GET", &list_uri, Some(t), ADMIN, None).await;
+        got.json()[0].clone()
+    };
+    let send = |body: Value| async { call(&app, "POST", STATUS, None, Some(body)).await.status };
+    // まだ知らせていない携帯は null
+    assert_eq!(first().await["status"], json!(null));
+    assert_eq!(first().await["status_at"], json!(null));
+
+    // 決めた項目だけを、最新の 1 件で上書きする
+    let mut extra = app_status(false);
+    extra["other"] = json!("x");
+    assert_eq!(send(status_body(&phone, extra)).await, 204);
+    assert_eq!(first().await["status"], app_status(false));
+    assert_eq!(send(status_body(&phone, app_status(true))).await, 204);
+    assert_eq!(first().await["status"], app_status(true));
+    assert!(first().await["status_at"].is_string());
+
+    // 形が違う・署名が違う・ほかの用途の署名では書かない
+    let with = |k: &str, v: Value| {
+        let mut status = app_status(false);
+        status[k] = v;
+        status_body(&phone, status)
+    };
+    let mut support_mac = status_body(&phone, app_status(false));
+    support_mac["mac"] = support_body(&phone, 0)["mac"].clone();
+    let mut old = status_body(&phone, app_status(false));
+    old["at"] = json!(NOW_MS / 1000 - 400);
+    for (body, status) in [
+        (with("app", json!("")), 400),
+        (with("app", json!("a".repeat(33))), 400),
+        (with("android", json!("1 1")), 400),
+        (with("can_control", json!("yes")), 400),
+        (json!({}), 400),
+        (support_mac, 403),
+        (old, 403),
+    ] {
+        assert_eq!(send(body).await, status);
+    }
+    assert_eq!(first().await["status"], app_status(true));
+
+    // 登録を消した携帯からは受けない
+    assert_eq!(unregister(&app, phone.unregister_body()).await, 204);
+    assert_eq!(send(status_body(&phone, app_status(true))).await, 403);
+}
+
+#[tokio::test]
 async fn support_needs_a_live_registration() {
     let app = app().await;
     let (t, other) = (tenant().await, tenant().await);
@@ -719,6 +785,12 @@ async fn db_failures_are_fixed_words() {
             "unregister",
         ),
         ("POST", SUPPORT, Some(support_body(&phone, 0)), "support"),
+        (
+            "POST",
+            STATUS,
+            Some(status_body(&phone, app_status(true))),
+            "status",
+        ),
         (
             "POST",
             VERIFY,

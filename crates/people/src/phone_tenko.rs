@@ -7,6 +7,7 @@
 //! - 携帯の答えの署名 = `HMAC(携帯の鍵, "alc-phone-tenko-v1" + 値 + 状態 + 乱数)` の先頭 12 バイト
 //! - 本人の削除の署名 = `HMAC(携帯の鍵, "alc-phone-unregister-v1" + 会社 + 登録の行)` の全 32 バイト
 //! - サポートを受けるときの署名 = `HMAC(携帯の鍵, "alc-phone-support-v1" + 会社 + 登録の行 + 時刻)` の全 32 バイト (時刻は unix 秒の 10 進)
+//! - アプリの状態を知らせるときの署名 = 上と同じ形で、用途が `"alc-phone-status-v1"`
 //!
 //! UUID はどれも小文字・ハイフンつきの文字列、何分目かは 10 進の文字列。署名の比較は `hmac` の一定時間の比較だけを使う。
 //! 携帯のアプリ (ippoan/AlcoholChecker) と同じ作りで、片方だけ変えると黙って通らなくなる。
@@ -35,6 +36,7 @@ const ROOT_PURPOSE: &str = "alc-phone-tenko-root-v1";
 const ANSWER_PURPOSE: &[u8] = b"alc-phone-tenko-v1";
 const UNREGISTER_PURPOSE: &str = "alc-phone-unregister-v1";
 const SUPPORT_PURPOSE: &str = "alc-phone-support-v1";
+const STATUS_PURPOSE: &str = "alc-phone-status-v1";
 /// サポートの署名の時刻と、サーバーの時計のずれの上限 (秒)
 const SUPPORT_MAX_SKEW: u64 = 300;
 
@@ -119,7 +121,16 @@ impl PhoneKey {
 
     /// サポートを受けるときの署名が合うか (全 32 バイト)
     pub fn verify_support(&self, tenant_id: Uuid, phone_id: Uuid, at: i64, mac: &[u8]) -> bool {
-        let message = format!("{SUPPORT_PURPOSE}{tenant_id}{phone_id}{at}");
+        self.verify_at(SUPPORT_PURPOSE, tenant_id, phone_id, at, mac)
+    }
+
+    /// アプリの状態を知らせるときの署名が合うか (全 32 バイト)
+    pub fn verify_status(&self, tenant_id: Uuid, phone_id: Uuid, at: i64, mac: &[u8]) -> bool {
+        self.verify_at(STATUS_PURPOSE, tenant_id, phone_id, at, mac)
+    }
+
+    fn verify_at(&self, purpose: &str, tenant: Uuid, phone: Uuid, at: i64, mac: &[u8]) -> bool {
+        let message = format!("{purpose}{tenant}{phone}{at}");
         keyed(&self.0, &message).verify_slice(mac).is_ok()
     }
 }
@@ -141,7 +152,7 @@ impl PhoneTenko {
         self.now_ms / MINUTE_MS
     }
 
-    /// サポートの署名の時刻 (unix 秒) が、いまに近いか
+    /// 署名の時刻 (unix 秒) が、いまに近いか
     pub fn is_recent(&self, at: i64) -> bool {
         (self.now_ms / 1000).abs_diff(at) <= SUPPORT_MAX_SKEW
     }
@@ -237,6 +248,7 @@ pub const SECRET_PATHS: &[&str] = &[
     "/api/employee-phones/claim",
     "/api/employee-phones/unregister",
     "/api/employee-phones/support",
+    "/api/employee-phones/status",
 ];
 
 /// 値の口だけの router。**DB につながない**ので、worker は接続の前にここへ分ける ([`VALUES_PATH`])
@@ -279,6 +291,11 @@ mod tests {
         assert!(!key().verify_support(TENANT, PHONE, 1_800_000_001, &support));
         assert!(!key().verify_support(PHONE, TENANT, 1_800_000_000, &support));
         assert!(!key().verify_support(TENANT, PHONE, 1_800_000_000, &support[..12]));
+        let status =
+            from_hex::<32>("719ba5aab960d46803d7f49a5fde5d1cb8a073bde78fb1ac950aa997933bc3a9")
+                .unwrap();
+        assert!(key().verify_status(TENANT, PHONE, 1_800_000_000, &status));
+        assert!(!key().verify_status(TENANT, PHONE, 1_800_000_000, &support));
         // 長さの違う署名・入れ替えた id は通らない
         assert!(!key().verify_unregister(TENANT, PHONE, &mac[..12]));
         assert!(!key().verify_unregister(PHONE, TENANT, &mac));

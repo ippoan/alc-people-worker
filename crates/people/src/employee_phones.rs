@@ -8,6 +8,7 @@
 //! | `POST /employee-phones/claim` | **会社なし** ([`public_router`])。コードだけで会社が決まり、携帯の鍵を返す |
 //! | `POST /employee-phones/unregister` | **会社なし**。携帯の鍵の署名を確かめた後だけ消す (行がもう無くても 204) |
 //! | `POST /employee-phones/support` | **会社なし**。携帯の鍵の署名が合い、登録済みで持ち主が在籍なら 200 と持ち主の名前。auth-worker がサポートの鍵を出す前に聞く (外の proxy の表には載せない) |
+//! | `POST /employee-phones/status` | **会社なし**。携帯の鍵の署名が合い、登録済みで持ち主が在籍なら、アプリの状態 ([`AppStatus`]) を上書きして 204 (外の proxy の表には載せない) |
 //! | `POST /phone-tenko/verify` | 点呼端末。通った答えだけに社員を返す。落ちた答えは件数も理由も返さない。`card_id` を添えたら、通った携帯の中のカード (交通系 IC) として覚える |
 //!
 //! - 検算は毎回 DB から読む。携帯の一覧も導いた鍵も要求をまたいで持たない (削除の直後から名前が返らない)
@@ -60,7 +61,7 @@ pub mod sql {
         " RETURNING code_expires_at"
     );
 
-    pub const LIST: &str = "SELECT id, label, registered_at FROM alc_api.employee_phones \
+    pub const LIST: &str = "SELECT id, label, registered_at, app_status, app_status_at FROM alc_api.employee_phones \
          WHERE tenant_id = $1 AND employee_id = $2 AND registered_at IS NOT NULL ORDER BY registered_at, id";
 
     pub const DELETE: &str = "DELETE FROM alc_api.employee_phones WHERE tenant_id = $1 AND id = $2";
@@ -82,6 +83,14 @@ pub mod sql {
         "SELECT e.name FROM alc_api.employee_phones p \
          JOIN alc_api.employees e ON e.tenant_id = p.tenant_id AND e.id = p.employee_id \
          WHERE p.tenant_id = $1 AND p.id = $2 AND p.registered_at IS NOT NULL AND ",
+        IN_SERVICE
+    );
+
+    /// アプリの状態を上書きする (登録が無い・持ち主が在籍でなければ 0 行)
+    pub const SAVE_STATUS: &str = const_format::concatcp!(
+        "UPDATE alc_api.employee_phones p SET app_status = $3, app_status_at = now() \
+         FROM alc_api.employees e WHERE e.tenant_id = p.tenant_id AND e.id = p.employee_id \
+         AND p.tenant_id = $1 AND p.id = $2 AND p.registered_at IS NOT NULL AND ",
         IN_SERVICE
     );
 
@@ -120,6 +129,9 @@ struct Phone {
     id: Uuid,
     label: Option<String>,
     registered_at: Option<DateTime<Utc>>,
+    /// アプリを開いたときに携帯が知らせた状態 (まだなら null)。自己申告なので、見せるだけで判断には使わない
+    status: Option<serde_json::Value>,
+    status_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +167,28 @@ struct Support {
     /// 署名した時刻 (unix 秒)
     at: i64,
     mac: String,
+}
+
+/// アプリの状態。ここに在る項目だけを保存する
+#[derive(Deserialize, Serialize)]
+struct AppStatus {
+    /// アプリの版と、Android の版
+    app: String,
+    android: String,
+    /// ユーザー補助がオン (サポートで管理者が操作できる)
+    can_control: bool,
+    notifications: bool,
+    /// NFC がオンか。無い機種は null
+    nfc: Option<bool>,
+    /// 「付近のデバイス」の許可。要らない Android では null
+    nearby: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct StatusReport {
+    #[serde(flatten)]
+    proof: Support,
+    status: AppStatus,
 }
 
 #[derive(Deserialize)]
@@ -232,6 +266,8 @@ async fn list_phones(
                     id: r.get(0),
                     label: r.get(1),
                     registered_at: r.get(2),
+                    status: r.get(3),
+                    status_at: r.get(4),
                 };
                 Ok(Out(rows.iter().map(phone).collect()))
             })
@@ -263,6 +299,26 @@ async fn owner_name(pg: &mut PgClient, tenant_id: Uuid, id: Uuid) -> Result<Opti
         })
         .await?;
     Ok(out.0)
+}
+
+/// アプリの状態を上書きする。保存できたか
+async fn save_status(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    id: Uuid,
+    status: serde_json::Value,
+) -> Result<bool, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let params = [
+                (&tenant_id as _, Type::UUID),
+                (&id as _, Type::UUID),
+                (&status as _, Type::JSONB),
+            ];
+            Ok(tx.execute_typed(sql::SAVE_STATUS, &params).await? > 0)
+        })
+    })
+    .await
 }
 
 /// 会社はコードから決まるので、transaction の tenant は nil (どの会社の行も RLS で見えない)
@@ -479,6 +535,37 @@ async fn support(
         .ok_or(StatusCode::FORBIDDEN)
 }
 
+async fn status(
+    State(state): State<AppState>,
+    body: Result<Json<StatusReport>, JsonRejection>,
+) -> Result<StatusCode, StatusCode> {
+    let secret = state.phone.secret()?;
+    let Json(StatusReport { proof, status }) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mac = STANDARD
+        .decode(&proof.mac)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let short = |s: &str| (1..=32).contains(&s.len()) && s.chars().all(|c| c.is_ascii_graphic());
+    if !short(&status.app) || !short(&status.android) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (tenant_id, phone_id) = (proof.tenant_id, proof.phone_id);
+    // 署名が通るまで DB に触れない
+    if !state.phone.is_recent(proof.at)
+        || !secret
+            .phone_key(tenant_id, phone_id)
+            .verify_status(tenant_id, phone_id, proof.at, &mac)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let status = serde_json::to_value(status).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut pg = state.pg.lock().await;
+    save_status(&mut pg, tenant_id, phone_id, status)
+        .await
+        .map_err(|e| state.db_fail("phone status", &e))?
+        .then_some(StatusCode::NO_CONTENT)
+        .ok_or(StatusCode::FORBIDDEN)
+}
+
 async fn verify(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -564,12 +651,13 @@ pub fn router() -> Router<AppState> {
         .route("/phone-tenko/verify", post(verify))
 }
 
-/// 会社なしの口。**この 3 本だけ** (コードか携帯の鍵の署名で会社が決まる。`X-Tenant-ID` は在っても見ない)
+/// 会社なしの口。**この 4 本だけ** (コードか携帯の鍵の署名で会社が決まる。`X-Tenant-ID` は在っても見ない)
 pub fn public_router() -> Router<AppState> {
     Router::new()
         .route("/employee-phones/claim", post(claim))
         .route("/employee-phones/unregister", post(unregister))
         .route("/employee-phones/support", post(support))
+        .route("/employee-phones/status", post(status))
         .route_layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
 }
 
