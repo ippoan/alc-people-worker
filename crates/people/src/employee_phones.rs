@@ -4,6 +4,7 @@
 //! |---|---|
 //! | `POST /employee-phones/register-codes` | 管理者か、キオスクの鍵 ([`require_admin_or_kiosk`])。携帯へ渡す 1 回限りのコード (10 分) |
 //! | `GET /employee-phones?employee_id=` | 管理者だけ。読み終えた (登録済みの) 携帯だけ |
+//! | `GET /employee-phones/overview` | 管理者か、運行管理者席の鍵 ([`require_admin_or_seat`])。在籍の人の登録済みの携帯の全部を、持ち主の名前とアプリの状態つきで (見るだけ) |
 //! | `DELETE /employee-phones/{id}` | 管理者だけ。行そのものを消す (204、無ければ 404) |
 //! | `POST /employee-phones/claim` | **会社なし** ([`public_router`])。コードだけで会社が決まり、携帯の鍵を返す |
 //! | `POST /employee-phones/unregister` | **会社なし**。携帯の鍵の署名を確かめた後だけ消す (行がもう無くても 204) |
@@ -63,6 +64,15 @@ pub mod sql {
 
     pub const LIST: &str = "SELECT id, label, registered_at, app_status, app_status_at FROM alc_api.employee_phones \
          WHERE tenant_id = $1 AND employee_id = $2 AND registered_at IS NOT NULL ORDER BY registered_at, id";
+
+    pub const OVERVIEW: &str = const_format::concatcp!(
+        "SELECT p.id, p.label, p.registered_at, p.app_status, p.app_status_at, e.name \
+         FROM alc_api.employee_phones p \
+         JOIN alc_api.employees e ON e.tenant_id = p.tenant_id AND e.id = p.employee_id \
+         WHERE p.tenant_id = $1 AND p.registered_at IS NOT NULL AND ",
+        IN_SERVICE,
+        " ORDER BY e.name, p.registered_at, p.id"
+    );
 
     pub const DELETE: &str = "DELETE FROM alc_api.employee_phones WHERE tenant_id = $1 AND id = $2";
 
@@ -132,6 +142,14 @@ struct Phone {
     /// アプリを開いたときに携帯が知らせた状態 (まだなら null)。自己申告なので、見せるだけで判断には使わない
     status: Option<serde_json::Value>,
     status_at: Option<DateTime<Utc>>,
+}
+
+/// 全員分の一覧の 1 行
+#[derive(Serialize)]
+struct OwnedPhone {
+    employee_name: String,
+    #[serde(flatten)]
+    phone: Phone,
 }
 
 #[derive(Deserialize)]
@@ -262,14 +280,37 @@ async fn list_phones(
                     (&employee_id as _, Type::UUID),
                 ];
                 let rows = tx.query_typed(sql::LIST, &params).await?;
-                let phone = |r: &tokio_postgres::Row| Phone {
-                    id: r.get(0),
-                    label: r.get(1),
-                    registered_at: r.get(2),
-                    status: r.get(3),
-                    status_at: r.get(4),
+                Ok(Out(rows.iter().map(Phone::from_row).collect()))
+            })
+        })
+        .await?;
+    Ok(out.0)
+}
+
+impl Phone {
+    /// [`sql::LIST`] と [`sql::OVERVIEW`] の初めの 5 列
+    fn from_row(r: &tokio_postgres::Row) -> Self {
+        Phone {
+            id: r.get(0),
+            label: r.get(1),
+            registered_at: r.get(2),
+            status: r.get(3),
+            status_at: r.get(4),
+        }
+    }
+}
+
+async fn all_phones(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<OwnedPhone>, Error> {
+    let out = pg
+        .tenant_tx(tenant_id, move |tx| {
+            Box::pin(async move {
+                let params = [(&tenant_id as _, Type::UUID)];
+                let rows = tx.query_typed(sql::OVERVIEW, &params).await?;
+                let owned = |r: &tokio_postgres::Row| OwnedPhone {
+                    employee_name: r.get(5),
+                    phone: Phone::from_row(r),
                 };
-                Ok(Out(rows.iter().map(phone).collect()))
+                Ok(Out(rows.iter().map(owned).collect()))
             })
         })
         .await?;
@@ -439,6 +480,17 @@ async fn list(
         .await
         .map(Json)
         .map_err(|e| state.db_fail("phone list", &e))
+}
+
+async fn overview(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+) -> Result<Json<Vec<OwnedPhone>>, StatusCode> {
+    let mut pg = state.pg.lock().await;
+    all_phones(&mut pg, tenant_id)
+        .await
+        .map(Json)
+        .map_err(|e| state.db_fail("phone overview", &e))
 }
 
 async fn remove(
@@ -616,13 +668,22 @@ async fn require_admin(req: Request, next: Next) -> Result<Response, StatusCode>
 /// (alc-app の `IcCardRegistration.vue`。IC カードの登録と同じ信頼の置き方)。
 /// `X-Device-Role` は auth-worker の端末用の proxy だけが、検証済みの鍵の役割を入れる
 async fn require_admin_or_kiosk(req: Request, next: Next) -> Result<Response, StatusCode> {
-    let headers = req.headers();
-    let kiosk = !headers.contains_key("X-User-Role")
-        && only_value(headers, "X-Device-Role") == Some(b"device-kiosk");
-    if !kiosk && !is_admin(headers) {
+    if !has_device_role(req.headers(), b"device-kiosk") && !is_admin(req.headers()) {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(req).await)
+}
+
+/// 管理者のほかに、運行管理者席の鍵も通す (一覧を見るだけの口)
+async fn require_admin_or_seat(req: Request, next: Next) -> Result<Response, StatusCode> {
+    if !has_device_role(req.headers(), b"device-tenko-manager") && !is_admin(req.headers()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(req).await)
+}
+
+fn has_device_role(headers: &HeaderMap, role: &[u8]) -> bool {
+    !headers.contains_key("X-User-Role") && only_value(headers, "X-Device-Role") == Some(role)
 }
 
 fn is_admin(headers: &HeaderMap) -> bool {
@@ -644,6 +705,10 @@ pub fn router() -> Router<AppState> {
         .route("/employee-phones", get(list))
         .route("/employee-phones/{id}", delete(remove))
         .route_layer(middleware::from_fn(require_admin))
+        .route(
+            "/employee-phones/overview",
+            get(overview).route_layer(middleware::from_fn(require_admin_or_seat)),
+        )
         .route(
             "/employee-phones/register-codes",
             post(register_code).route_layer(middleware::from_fn(require_admin_or_kiosk)),

@@ -89,6 +89,9 @@ fn support_body(phone: &Phone, ago: i64) -> Value {
 }
 
 const STATUS: &str = "/api/employee-phones/status";
+const OVERVIEW: &str = "/api/employee-phones/overview";
+/// 運行管理者席の鍵
+const SEAT: &[(&str, &str)] = &[("X-Device-Role", "device-tenko-manager")];
 
 fn status_body(phone: &Phone, status: Value) -> Value {
     let at = NOW_MS / 1000;
@@ -338,6 +341,7 @@ async fn admin_only() {
             ("POST", CODES, body()),
             ("GET", list.as_str(), None),
             ("DELETE", one.as_str(), None),
+            ("GET", OVERVIEW, None),
         ] {
             let got = call_with(&app, method, uri, Some(t), headers, body).await;
             assert_eq!(
@@ -353,8 +357,19 @@ async fn admin_only() {
         ("POST", CODES, body(), 200),
         ("GET", list.as_str(), None, 403),
         ("DELETE", one.as_str(), None, 403),
+        ("GET", OVERVIEW, None, 403),
     ] {
         let got = call_with(&app, method, uri, Some(t), kiosk, body).await;
+        assert_eq!(got.status, status, "{method} {uri}");
+    }
+    // 運行管理者席の鍵に開くのは、全員分の一覧を見る口だけ
+    for (method, uri, body, status) in [
+        ("GET", OVERVIEW, None, 200),
+        ("POST", CODES, body(), 403),
+        ("GET", list.as_str(), None, 403),
+        ("DELETE", one.as_str(), None, 403),
+    ] {
+        let got = call_with(&app, method, uri, Some(t), SEAT, body).await;
         assert_eq!(got.status, status, "{method} {uri}");
     }
     // 会社が無ければ、管理者でも 401。検算も同じ
@@ -502,6 +517,41 @@ async fn status_is_saved_for_a_live_registration() {
     // 登録を消した携帯からは受けない
     assert_eq!(unregister(&app, phone.unregister_body()).await, 204);
     assert_eq!(send(status_body(&phone, app_status(true))).await, 403);
+}
+
+/// 全員分の一覧: 登録済みで在籍の人の携帯だけを、名前と状態つきで。ほかの会社の分は出ない
+#[tokio::test]
+async fn overview_lists_phones_in_service() {
+    let app = app().await;
+    let (t, other) = (tenant().await, tenant().await);
+    let (a, b) = (employee(t, "A 一郎").await, employee(t, "B 二郎").await);
+    let phone = register(&app, t, a, "P").await;
+    register(&app, t, b, "Q").await;
+    code(&app, t, a).await; // 読まれていないコードは出ない
+    let body = status_body(&phone, app_status(true));
+    assert_eq!(
+        call(&app, "POST", STATUS, None, Some(body)).await.status,
+        204
+    );
+    let get = |t| call_with(&app, "GET", OVERVIEW, Some(t), SEAT, None);
+    let all = get(t).await.json();
+    let names: Vec<_> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| &p["employee_name"])
+        .collect();
+    assert_eq!(names, ["A 一郎", "B 二郎"]);
+    assert_eq!(all[0]["label"], "P");
+    assert_eq!(all[0]["status"], app_status(true));
+    assert_eq!(all[1]["status"], json!(null));
+    assert_eq!(get(other).await.json(), json!([]));
+    exec(
+        "UPDATE alc_api.employees SET deleted_at = now() WHERE id = $1",
+        &[&b],
+    )
+    .await;
+    assert_eq!(get(t).await.json().as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -791,6 +841,7 @@ async fn db_failures_are_fixed_words() {
             Some(status_body(&phone, app_status(true))),
             "status",
         ),
+        ("GET", OVERVIEW, None, "overview"),
         (
             "POST",
             VERIFY,
@@ -809,7 +860,7 @@ async fn db_failures_are_fixed_words() {
     for (method, uri, body, stage) in &cases {
         let app = build(client_as(READ_ONLY_ROLE).await);
         let got = call_with(&app, method, uri, Some(t), ADMIN, body.clone()).await;
-        let reads = ["list", "verify", "support"].contains(stage);
+        let reads = ["list", "verify", "support", "overview"].contains(stage);
         assert_eq!(got.status, if reads { 200 } else { 500 }, "{stage}");
         assert_logs_clean(&app, &secrets);
     }
